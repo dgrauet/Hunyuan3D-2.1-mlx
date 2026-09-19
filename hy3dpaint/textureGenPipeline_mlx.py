@@ -35,6 +35,79 @@ def _convert_obj_to_glb(obj_path: str, glb_path: str) -> bool:
     mesh = trimesh.load(obj_path, process=False)
     mesh.export(glb_path)
     return os.path.exists(glb_path)
+
+
+def _patch_glb_clamp_to_edge(glb_path: str) -> None:
+    """Force CLAMP_TO_EDGE texture wrapping on an exported GLB, in place.
+
+    trimesh's glTF exporter never writes a `samplers` array, so every
+    texture falls back to the glTF spec default: wrapS/wrapT = REPEAT
+    (10497). Our baked atlas has UV charts packed edge-to-edge (some
+    touching the atlas border) with only a few pixels of gutter padding
+    around each chart. Under REPEAT wrapping, any GPU-side mipmap or
+    bilinear sampling that reaches past a chart's edge — routine for
+    real-time PBR renderers like Blender or macOS Preview/Quick Look,
+    but absent from naive nearest-neighbor test renders — wraps around
+    to the opposite side of the atlas and samples an unrelated chart,
+    producing scattered wrong-color "smearing". CLAMP_TO_EDGE (33071)
+    makes any out-of-footprint sample repeat the nearest edge texel
+    instead, which is always safe (either background or the same
+    chart's own edge color).
+    """
+    import json
+    import struct
+
+    with open(glb_path, "rb") as f:
+        data = f.read()
+
+    magic, version, total_length = struct.unpack("<4sII", data[:12])
+    if magic != b"glTF":
+        return  # not a GLB we understand; leave untouched
+
+    offset = 12
+    json_chunk = None
+    bin_chunk = None
+    while offset < len(data):
+        chunk_length, chunk_type = struct.unpack("<II", data[offset:offset + 8])
+        chunk_data = data[offset + 8:offset + 8 + chunk_length]
+        if chunk_type == 0x4E4F534A:  # 'JSON'
+            json_chunk = chunk_data
+        elif chunk_type == 0x004E4942:  # 'BIN\0'
+            bin_chunk = chunk_data
+        offset += 8 + chunk_length
+
+    if json_chunk is None:
+        return
+
+    gltf = json.loads(json_chunk)
+    textures = gltf.get("textures")
+    if not textures:
+        return
+
+    gltf["samplers"] = [{"wrapS": 33071, "wrapT": 33071}]
+    for tex in textures:
+        tex["sampler"] = 0
+
+    new_json_bytes = json.dumps(gltf).encode("utf-8")
+    pad = (4 - len(new_json_bytes) % 4) % 4
+    new_json_bytes += b" " * pad  # glTF spec: JSON chunks pad with 0x20
+
+    chunks = [(0x4E4F534A, new_json_bytes)]
+    if bin_chunk is not None:
+        chunks.append((0x004E4942, bin_chunk))
+
+    out = bytearray()
+    body = bytearray()
+    for chunk_type, chunk_data in chunks:
+        body += struct.pack("<II", len(chunk_data), chunk_type)
+        body += chunk_data
+    out += struct.pack("<4sII", b"glTF", 2, 12 + len(body))
+    out += body
+
+    with open(glb_path, "wb") as f:
+        f.write(out)
+
+
 try:
     from utils.simplify_mesh_utils import remesh_mesh
 except ImportError:
@@ -384,5 +457,6 @@ class Hunyuan3DPaintPipelineMLX:
                 in_mem.export(glb_path)
             else:
                 _convert_obj_to_glb(output_mesh_path, glb_path)
+            _patch_glb_clamp_to_edge(glb_path)
 
         return output_mesh_path

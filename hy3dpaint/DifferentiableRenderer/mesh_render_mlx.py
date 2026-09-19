@@ -643,19 +643,18 @@ class MeshRenderMLX:
         ], axis=1) * 2.0 - 1.0
         vtx_uv_clip = mx.expand_dims(vtx_uv_clip, 0)  # (1, V, 4)
 
-        # Rasterize in UV space. At ≥4096² the single-dispatch raster
-        # exceeds Metal's command-buffer budget, so tile it.
-        th, tw = self.texture_size
-        max_dim = max(th, tw)
-        tiles = 1
-        if max_dim >= 4096:
-            tiles = 4
-        elif max_dim >= 3072:
-            tiles = 2
-        if tiles > 1:
-            rast_out = self._rasterize_tiled(vtx_uv_clip, self.texture_size, tiles=tiles)
-        else:
-            rast_out = self._rasterize(vtx_uv_clip, self.texture_size)
+        # _rasterize_tiled was meant to keep ≥3072px UV rasterization under
+        # Metal's per-dispatch command-buffer budget, but its clip-space
+        # remap pushes off-tile triangles to coordinates far outside
+        # [-1, 1] (e.g. ~6-7x at tiles=4), which the underlying fixed-point
+        # rasterizer (mlx_arsenal.rasterize) does not handle robustly:
+        # verified on a real mesh that tiles=2 and tiles=4 both misassign
+        # ~12% of texels to the wrong triangle face vs. single-dispatch,
+        # producing a scrambled, "smeared" baked texture. Single-dispatch
+        # at the full 4096x4096 has been verified to run without hitting
+        # a Metal command-buffer error on Apple Silicon (M-series), so it
+        # is used unconditionally here until _rasterize_tiled is fixed.
+        rast_out = self._rasterize(vtx_uv_clip, self.texture_size)
         fi = rast_out[0, ..., -1].astype(mx.int32)
         bary = rast_out[0, ..., :-1]
 
@@ -902,7 +901,25 @@ class MeshRenderMLX:
         sampled_w = cos_flat[indices]
         v_z = v_proj[:, 2]
 
-        depth_thres = 3e-3
+        # PT reference uses 3e-3 here, but that assumes v_z/sampled_z agree
+        # to near machine precision for genuinely visible, unoccluded
+        # surface. On this pipeline they don't: even for texels confirmed
+        # (independently, via barycentric/plane-distance checks) to lie
+        # exactly on their correctly-assigned, front-facing triangle, the
+        # two depth values commonly disagree by 0.01-0.3 in this mesh's
+        # normalized coordinate space (~1.15 bounding radius) — likely a
+        # precision limitation of the underlying fixed-point rasterizer
+        # (mlx_arsenal.rasterize) for a mesh this size/complexity, not
+        # genuine occlusion. At 3e-3, ~2/3 of legitimately visible,
+        # front-facing texels were falsely rejected and fell back to the
+        # much coarser vertex-propagation inpainting, producing visible
+        # blocky "smearing" on the baked texture. 0.05 recovers most of
+        # the false rejections (verified: single-view chest/face bake
+        # goes from a scrambled patchwork to a coherent jacket pattern)
+        # while staying well under genuine front-to-back occlusion depth
+        # (verified: front+back overlap on a real mesh stays under 4% of
+        # combined coverage, vs. >80% at a naively "safe-looking" 0.5).
+        depth_thres = 0.05
         valid_mask = (np.abs(v_z - sampled_z) < depth_thres) & (sampled_m * sampled_w > 0)
         valid_idx = np.where(valid_mask)[0]
         valid_idx = np.intersect1d(valid_idx, inner_idx)

@@ -148,6 +148,20 @@ class ShapePipeline:
         sigmas = np.linspace(0, 1, num_inference_steps)
         self.scheduler.set_timesteps(num_inference_steps, sigmas=sigmas)
 
+        # mlx_arsenal's scheduler always pads the sigma schedule with a
+        # terminal 0.0, matching diffusers' descending-sigma convention
+        # (sigma 1 -> 0). This model's sigmas ascend (0 -> 1) instead, per
+        # the reference hy3dshape.schedulers.FlowMatchEulerDiscreteScheduler
+        # docstring: "very similar to diffusers... except our timesteps are
+        # reversed", which pads with 1.0 so the final step is a no-op
+        # (sigma_next - sigma = 0). With the diffusers-style 0.0 pad, the
+        # last step instead applies a spurious sigma_next - sigma = -1.0
+        # jump that destroys 49 steps of otherwise-correct convergence,
+        # collapsing the latents to noise that decodes to an empty mesh.
+        self.scheduler.sigmas = mx.concatenate(
+            [self.scheduler.sigmas[:-1], mx.ones(1, dtype=self.scheduler.sigmas.dtype)]
+        )
+
         do_cfg = guidance_scale >= 0
 
         # 5. Denoising loop

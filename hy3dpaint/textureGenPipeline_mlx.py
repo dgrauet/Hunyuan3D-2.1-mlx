@@ -76,6 +76,13 @@ class Hunyuan3DPaintConfigMLX:
         self.use_mlx_super_res = True
         self.mlx_super_res_filename = "realesrgan_x4plus.safetensors"
 
+        # Cap on MLX's buffer cache, in GiB (None keeps the MLX default).
+        # MLX keeps freed buffers for reuse up to its memory limit, so over
+        # the denoising loop the cache grows to ~21 GiB next to ~10 GiB of
+        # live arrays. Capping it holds the footprint near the live set and
+        # measured no slower (the 6-view diffusion was ~12% faster).
+        self.mlx_cache_limit_gb = 2
+
         self.raster_mode = "mlx"
         self.bake_mode = "back_sample"
         self.render_size = 1024 * 2
@@ -128,6 +135,7 @@ class Hunyuan3DPaintPipelineMLX:
         PyTorch path: diffusion + super-res on CUDA (legacy).
         """
         if self.config.use_mlx_diffusion:
+            self._apply_mlx_cache_limit()
             from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
             self.models["mlx_model"] = HunyuanPaintModelMLX.from_pretrained(
                 self.config.mlx_weights_source,
@@ -152,6 +160,18 @@ class Hunyuan3DPaintPipelineMLX:
         except (ImportError, RuntimeError) as e:
             print(f"ML models not loaded ({e}). "
                   "Pipeline can still run render/bake with pre-generated images.")
+
+    def _apply_mlx_cache_limit(self) -> None:
+        """Cap MLX's buffer cache at ``config.mlx_cache_limit_gb``.
+
+        The limit is process-wide and stays in place after the pipeline
+        returns; it also releases what an earlier stage left in the cache.
+        """
+        limit_gb = getattr(self.config, "mlx_cache_limit_gb", None)
+        if limit_gb is None:
+            return
+        import mlx.core as mx
+        mx.set_cache_limit(int(limit_gb * 1024**3))
 
     def _resolve_super_res_weights(self) -> str:
         """Resolve RealESRGAN MLX weights path.

@@ -87,13 +87,22 @@ class AttentionBlock(nn.Module):
 
 
 class Downsample2D(nn.Module):
-    """Spatial downsample via stride-2 convolution."""
+    """Spatial downsample via stride-2 convolution.
+
+    Mirrors diffusers ``Downsample2D(use_conv=True, padding=0)`` as built by
+    ``DownEncoderBlock2D``: pad one pixel on the bottom/right only, then
+    convolve without padding. Symmetric ``padding=1`` has the same output
+    shape but reads each window one pixel earlier, shifting the encoding by
+    one pixel per stage (7 px at full resolution over the three stages).
+    """
 
     def __init__(self, channels: int):
         super().__init__()
-        self.conv = nn.Conv2d(channels, channels, kernel_size=3, stride=2, padding=1)
+        self.conv = nn.Conv2d(channels, channels, kernel_size=3, stride=2, padding=0)
 
     def __call__(self, x: mx.array) -> mx.array:
+        # NHWC equivalent of F.pad(x, (0, 1, 0, 1), mode="constant", value=0)
+        x = mx.pad(x, [(0, 0), (0, 1), (0, 1), (0, 0)])
         return self.conv(x)
 
 

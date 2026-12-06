@@ -196,6 +196,108 @@ class TestUniPCScheduler:
         # After denoising, values should be finite
         assert not mx.isnan(sample).any().item()
 
+    def test_sigmas_follow_the_trailing_timesteps(self):
+        sched = UniPCMultistepSchedulerMLX()
+        sched.set_timesteps(15)
+        assert sched.timesteps.tolist() == [
+            999, 932, 866, 799, 732, 666, 599, 532, 466, 399, 332, 266, 199, 132, 66,
+        ]
+        sigmas = np.asarray(sched.sigmas)
+        assert sigmas.shape == (16,)
+        assert np.all(np.diff(sigmas) < 0)
+        assert sigmas[-1] == 0.0
+        # Zero terminal SNR: alphas_cumprod[-1] is pinned to 2**-24.
+        np.testing.assert_allclose(sigmas[0], 4096.0, rtol=1e-4)
+
+    def test_single_step_returns_the_x0_prediction(self):
+        """With one step the predictor jumps to sigma 0, i.e. to x0."""
+        sched = UniPCMultistepSchedulerMLX()
+        sched.set_timesteps(1)
+        sample = mx.random.normal((1, 4, 8, 8))
+        v_pred = mx.random.normal((1, 4, 8, 8))
+        out = sched.step(v_pred, int(sched.timesteps[0]), sample)
+
+        sigma = float(sched.sigmas[0])
+        alpha_t = 1.0 / (sigma**2 + 1.0) ** 0.5
+        sigma_t = sigma * alpha_t
+        expected = alpha_t * np.array(sample) - sigma_t * np.array(v_pred)
+        np.testing.assert_allclose(np.array(out), expected, atol=1e-5)
+
+    def test_step_depends_on_the_previous_model_output(self):
+        """UniPC is a multistep solver: a first-order (DDIM) step is not."""
+        rng = np.random.default_rng(0)
+        sample = mx.array(rng.standard_normal((1, 4, 8, 8)).astype(np.float32))
+        v_now = mx.array(rng.standard_normal((1, 4, 8, 8)).astype(np.float32))
+
+        outs = []
+        for seed in (1, 2):
+            sched = UniPCMultistepSchedulerMLX()
+            sched.set_timesteps(5)
+            v_first = mx.array(
+                np.random.default_rng(seed).standard_normal((1, 4, 8, 8)).astype(np.float32)
+            )
+            sched.step(v_first, int(sched.timesteps[0]), sample)
+            outs.append(np.array(sched.step(v_now, int(sched.timesteps[1]), sample)))
+        assert np.abs(outs[0] - outs[1]).max() > 1e-3
+
+    def test_step_keeps_fp16(self):
+        """fp32 schedule scalars must not upcast fp16 latents."""
+        sched = UniPCMultistepSchedulerMLX()
+        sched.set_timesteps(4)
+        sample = mx.random.normal((1, 4, 8, 8)).astype(mx.float16)
+        for t in sched.timesteps:
+            v_pred = mx.random.normal((1, 4, 8, 8)).astype(mx.float16)
+            sample = sched.step(v_pred, int(t), sample)
+            assert sample.dtype == mx.float16
+        assert not mx.isnan(sample).any().item()
+
+    @pytest.mark.parametrize("num_inference_steps", [5, 15])
+    @pytest.mark.parametrize("solver_order", [2, 3])
+    def test_matches_diffusers_unipc(self, num_inference_steps, solver_order):
+        """Step-for-step parity with the reference sampler (dev-only deps).
+
+        The reference is built like ``utils/multiview_utils.py``: the
+        checkpoint's DDIM config handed to ``UniPCMultistepScheduler``.
+        """
+        torch = pytest.importorskip("torch")
+        diffusers = pytest.importorskip("diffusers")
+
+        ddim = diffusers.DDIMScheduler(
+            beta_end=0.012, beta_schedule="scaled_linear", beta_start=0.00085,
+            clip_sample=False, num_train_timesteps=1000,
+            prediction_type="v_prediction", set_alpha_to_one=True, steps_offset=1,
+            timestep_spacing="trailing", rescale_betas_zero_snr=True,
+        )
+        reference = diffusers.UniPCMultistepScheduler.from_config(
+            ddim.config, timestep_spacing="trailing", solver_order=solver_order,
+        )
+        reference.set_timesteps(num_inference_steps)
+        sched = UniPCMultistepSchedulerMLX(SchedulerConfig(solver_order=solver_order))
+        sched.set_timesteps(num_inference_steps)
+
+        assert sched.timesteps.tolist() == reference.timesteps.tolist()
+        np.testing.assert_allclose(
+            np.asarray(sched.sigmas), reference.sigmas.numpy(), rtol=1e-5
+        )
+
+        # Exact denoiser of +-1 data, E[x0 | x_t] = tanh(alpha x / sigma^2):
+        # nonlinear enough for the second-order terms to matter.
+        alphas_cumprod = reference.alphas_cumprod.numpy().astype(np.float64)
+        rng = np.random.default_rng(0)
+        noise = rng.standard_normal((2, 4, 8, 8)).astype(np.float32)
+        sample_pt, sample_mx = torch.from_numpy(noise), mx.array(noise)
+        for t in reference.timesteps:
+            alpha_t = np.sqrt(alphas_cumprod[int(t)])
+            sigma_t = np.sqrt(1.0 - alphas_cumprod[int(t)])
+            x = sample_pt.numpy().astype(np.float64)
+            x0_hat = np.tanh(alpha_t * x / sigma_t**2)
+            v_pred = ((alpha_t * x - x0_hat) / sigma_t).astype(np.float32)
+            sample_pt = reference.step(torch.from_numpy(v_pred), t, sample_pt).prev_sample
+            sample_mx = sched.step(mx.array(v_pred), int(t), sample_mx)
+            np.testing.assert_allclose(
+                np.array(sample_mx), sample_pt.numpy(), rtol=0, atol=2e-5
+            )
+
     def test_scale_model_input_identity(self):
         sched = UniPCMultistepSchedulerMLX()
         sample = mx.ones((1, 4, 8, 8))

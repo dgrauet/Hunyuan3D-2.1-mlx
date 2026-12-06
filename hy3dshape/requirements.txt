@@ -40,7 +40,7 @@ onnxruntime
 #geventhttpclient
 
 # MLX port
-mlx>=0.31.0
-mlx-arsenal>=0.10.1
+mlx>=0.32.1
+mlx-arsenal>=0.19.0
 safetensors
 Pillow

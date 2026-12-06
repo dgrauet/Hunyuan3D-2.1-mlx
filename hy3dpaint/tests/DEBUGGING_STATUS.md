@@ -86,3 +86,31 @@ and neighbouring colours along every edge.
 
 Check: encode then decode any image and measure the translation
 (`cv2.phaseCorrelate`). Before: (7.1, 7.1) px. After: (0.0, 0.0) px.
+
+## Paint sampler: UniPC, not DDIM (fixed)
+
+The reference does not sample with the scheduler stored in the checkpoint.
+`utils/multiview_utils.py` replaces that DDIM scheduler with
+`UniPCMultistepScheduler.from_config(config, timestep_spacing="trailing")`
+and runs 15 steps: a second-order multistep predictor (`bh2`, data
+prediction) with a corrector, falling back to first order on the last step.
+
+`UniPCMultistepSchedulerMLX` carried the name but took a single first-order
+DDIM step per call, with no history and no corrector. The timesteps were the
+same, so nothing looked wrong; only the integration error was larger.
+`scheduler_mlx.py` is now a method-by-method port of the diffusers class.
+
+Check (`test_matches_diffusers_unipc`): same model outputs through both
+schedulers, compared after every step. fp32: max abs diff 2e-6. fp16: one
+unit in the last place, and the samples stay fp16 like the reference (its
+fp32 0-d schedule tensors are weak in PyTorch promotion; the port passes
+them as Python floats).
+
+Size of the old error, on an exact nonlinear denoiser (data = ±1,
+`E[x0 | x_t] = tanh(alpha x / sigma^2)`), mean abs distance to a 1000-step
+solution after 15 steps: 0.0072 with the old step, 0.0032 with UniPC.
+
+On a full Stage 2 run (same mesh, image and seed) the views keep their
+content and gain local contrast: mean absolute Laplacian over the foreground
+rises in 5 of 6 albedo views and in all 6 metallic-roughness views (+12% to
++55% on the latter). Diffusion time is unchanged (260 s for 15 steps).

@@ -15,11 +15,10 @@ import mlx.nn as nn
 import numpy as np
 from PIL import Image
 
-from mlx_arsenal.diffusion import FlowMatchEulerDiscreteScheduler
-
 from .models.conditioner_mlx import ImageEncoder
 from .models.denoisers.hunyuandit_mlx import HunYuanDiTPlain
 from .models.autoencoders.model_mlx import ShapeVAEDecoder
+from .schedulers_mlx import FlowMatchEulerDiscreteScheduler
 
 
 def _materialize(*args):
@@ -177,10 +176,9 @@ class ShapePipeline:
                 pred_cond, pred_uncond = noise_pred[:1], noise_pred[1:]
                 noise_pred = pred_uncond + guidance_scale * (pred_cond - pred_uncond)
 
-            # Euler step. The scheduler's fp32 sigmas promote the update to
-            # fp32; cast back like diffusers FlowMatchEulerDiscreteScheduler
-            # (upcast for precision, return prev_sample in model dtype).
-            latents = self.scheduler.step(noise_pred, t, latents).astype(self.dtype)
+            # Euler step. Like the reference scheduler, step() upcasts to
+            # fp32 for precision and returns prev_sample in the model dtype.
+            latents = self.scheduler.step(noise_pred, t, latents)
             _materialize(latents)
 
         # 6. Free DiT to save memory

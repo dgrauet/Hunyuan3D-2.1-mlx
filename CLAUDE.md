@@ -22,7 +22,7 @@ This fork must stay trivially mergeable with upstream:
 
 ```bash
 # Unit suite (~2 s, no weights needed) — this is what CI runs
-.venv/bin/python -m pytest -q hy3dpaint/tests \
+.venv/bin/python -m pytest -q hy3dshape/tests hy3dpaint/tests \
   --ignore=hy3dpaint/tests/test_e2e_paint.py \
   --ignore=hy3dpaint/tests/test_e2e_mesh.py
 ```

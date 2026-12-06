@@ -111,6 +111,27 @@ Size of the old error, on an exact nonlinear denoiser (data = ±1,
 solution after 15 steps: 0.0072 with the old step, 0.0032 with UniPC.
 
 On a full Stage 2 run (same mesh, image and seed) the views keep their
-content and gain local contrast: mean absolute Laplacian over the foreground
-rises in 5 of 6 albedo views and in all 6 metallic-roughness views (+12% to
-+55% on the latter). Diffusion time is unchanged (260 s for 15 steps).
+subject and layout, and local contrast rises: mean absolute Laplacian over
+the foreground goes up in 5 of 6 albedo views and in all 6
+metallic-roughness views (+12% to +55% on the latter). Diffusion time is
+unchanged (260 s for 15 steps).
+
+The change is not only sharpness. On `assets/case_2` the back view
+(azimuth 180) comes out with much darker hair than before (mean abs
+difference 31.6/255 on that view, 11 to 20 on the others). To tell which of
+the two 15-step results is right, both samplers were also run for 50 steps.
+Mean abs difference over the foreground, averaged over the 6 albedo views
+(/255):
+
+| 15-step result | vs old step, 50 steps | vs UniPC, 50 steps |
+|---|---|---|
+| old step | 15.4 | 16.9 |
+| UniPC | 12.4 | 11.9 |
+
+The two 50-step runs agree with each other (2.6) and both show the darker
+back hair, so that shading is what the model produces at convergence; the
+old step's lighter result was integration error. UniPC at 15 steps is the
+closer of the two on every view, though it overshoots: its back view is
+darker than either 50-step result. The metallic-roughness views follow the
+same order with a smaller gap (17.7 and 18.2 for UniPC against 19.4 and
+20.2).

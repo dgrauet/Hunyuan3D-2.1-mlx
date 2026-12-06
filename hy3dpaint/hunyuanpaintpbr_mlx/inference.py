@@ -8,6 +8,7 @@ Reproduces the PyTorch pipeline's denoising loop:
 - View-dependent guidance scaling
 """
 
+import math
 from typing import Dict, List, Optional
 
 import mlx.core as mx
@@ -50,6 +51,33 @@ def _compute_dino_features_hf(model, ref_u8: np.ndarray) -> mx.array:
     del proc, pt_dino, pt_in, pt_feat
     _gc.collect()
     return out
+
+
+def _pool_dino_tokens(dino_feat: mx.array, grid: int = 16) -> mx.array:
+    """Pool the DINO patch grid down to ``grid`` x ``grid`` tokens.
+
+    Args:
+        dino_feat: (1, 1 + G*G, D) CLS token followed by a G x G patch grid.
+        grid: Target grid side.
+
+    Returns:
+        (1, 1 + grid*grid, D) in ``dino_feat``'s dtype, or ``dino_feat``
+        itself when its patch grid is not a square larger than ``grid``.
+    """
+    n_patches = dino_feat.shape[1] - 1
+    g_old = int(round(math.sqrt(n_patches)))
+    if g_old * g_old != n_patches or g_old <= grid:
+        return dino_feat
+
+    cls = dino_feat[:, :1, :]
+    patch = dino_feat[:, 1:, :].reshape(1, g_old, g_old, -1)
+    # Downsample via bilinear interpolation. nn.Upsample(mode="linear")
+    # returns fp32 whatever the input dtype; cast back, otherwise the fp32
+    # DINO context upcasts attn_dino's output and with it every transformer
+    # block of the "full" CFG pass (one UNet forward out of three).
+    up = nn.Upsample(scale_factor=(grid / g_old, grid / g_old), mode="linear")
+    patch_d = up(patch).astype(dino_feat.dtype).reshape(1, grid * grid, -1)
+    return mx.concatenate([cls, patch_d], axis=1)
 
 
 def _cam_mapping(azim: float) -> float:
@@ -160,18 +188,7 @@ def generate_multiview_pbr(
     # both fp32 and fp16.
     dino_in = preprocess_for_dino(ref_u8).astype(mx.float16)
     dino_feat = model.dino(dino_in)  # (1, 1370, 1536)
-    # Separate CLS + patch grid, avg-pool 37x37 -> 16x16
-    import math as _math
-    N_full = dino_feat.shape[1] - 1
-    g_old = int(round(_math.sqrt(N_full)))
-    if g_old * g_old == N_full and g_old > 16:
-        cls = dino_feat[:, :1, :]
-        patch = dino_feat[:, 1:, :].reshape(1, g_old, g_old, -1)
-        # Downsample to 16x16 via adaptive average pool (bilinear in MLX)
-        up = nn.Upsample(scale_factor=(16.0 / g_old, 16.0 / g_old),
-                         mode="linear")
-        patch_d = up(patch).reshape(1, 16 * 16, -1)
-        dino_feat = mx.concatenate([cls, patch_d], axis=1)
+    dino_feat = _pool_dino_tokens(dino_feat)  # (1, 257, 1536)
     dino_proj = model.image_proj(dino_feat)
     mx.synchronize()
 

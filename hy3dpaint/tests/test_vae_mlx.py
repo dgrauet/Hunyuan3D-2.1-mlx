@@ -14,6 +14,7 @@ from hunyuanpaintpbr_mlx.vae_mlx import (
     AutoencoderKLMLX,
     Decoder,
     DownEncoderBlock2D,
+    Downsample2D,
     Encoder,
     ResnetBlock2D,
     UpDecoderBlock2D,
@@ -48,6 +49,69 @@ class TestResnetBlock2D:
         out = block(x)
         mx.eval(out)
         assert not mx.isnan(out).any().item()
+
+
+# ---------------------------------------------------------------------------
+# Downsample2D
+# ---------------------------------------------------------------------------
+
+
+class TestDownsample2D:
+    """The VAE encoder downsample pads bottom/right only.
+
+    diffusers builds it as ``Downsample2D(padding=0)``:
+    ``F.pad(x, (0, 1, 0, 1))`` then a stride-2 conv without padding, so
+    output ``(i, j)`` reads input rows ``2i..2i+2``. Symmetric ``padding=1``
+    reads ``2i-1..2i+1`` instead, shifting the encoding by one pixel per
+    stage (7 px over the three stages at full resolution).
+    """
+
+    @staticmethod
+    def _set_weights(down, weight, bias):
+        down.conv.weight = mx.array(weight)
+        down.conv.bias = mx.array(bias)
+
+    def test_window_starts_at_even_input_index(self):
+        channels, size = 2, 8
+        down = Downsample2D(channels)
+        # Kernel that copies the top-left tap of its 3x3 window.
+        weight = np.zeros((channels, 3, 3, channels), dtype=np.float32)
+        for c in range(channels):
+            weight[c, 0, 0, c] = 1.0
+        self._set_weights(down, weight, np.zeros(channels, dtype=np.float32))
+
+        x = np.random.default_rng(0).standard_normal(
+            (1, size, size, channels)
+        ).astype(np.float32)
+        out = np.array(down(mx.array(x)))
+
+        assert out.shape == (1, size // 2, size // 2, channels)
+        np.testing.assert_allclose(out, x[:, ::2, ::2, :], atol=1e-6)
+
+    def test_matches_pytorch_reference(self):
+        torch = pytest.importorskip("torch")
+        channels, size = 4, 16
+        rng = np.random.default_rng(1)
+        weight = rng.standard_normal((channels, 3, 3, channels)).astype(np.float32)
+        bias = rng.standard_normal(channels).astype(np.float32)
+        x = rng.standard_normal((1, size, size, channels)).astype(np.float32)
+
+        down = Downsample2D(channels)
+        self._set_weights(down, weight, bias)
+        out = np.array(down(mx.array(x)))
+
+        # diffusers Downsample2D(use_conv=True, padding=0).forward
+        x_pt = torch.from_numpy(x).permute(0, 3, 1, 2)
+        x_pt = torch.nn.functional.pad(x_pt, (0, 1, 0, 1), mode="constant", value=0)
+        ref = torch.nn.functional.conv2d(
+            x_pt,
+            torch.from_numpy(weight).permute(0, 3, 1, 2),
+            torch.from_numpy(bias),
+            stride=2,
+            padding=0,
+        ).permute(0, 2, 3, 1).numpy()
+
+        np.testing.assert_allclose(out, ref, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------

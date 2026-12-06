@@ -4,7 +4,7 @@
 
 | Component | Diff (max_abs) | Status |
 |---|---|---|
-| VAE encode | bit-identical | ✅ MATCH |
+| VAE encode | 0 px round-trip shift | ✅ MATCH (weights bit-identical; forward needed the encoder downsample padding fix below) |
 | Conv layers | 0 | ✅ MATCH |
 | GroupNorm | 7e-7 | ✅ MATCH (with pytorch_compatible=True) |
 | Timestep embedding | 3e-5 | ✅ MATCH |
@@ -70,3 +70,19 @@ Final line should show `[final] max_abs=1.17e-05 [MATCH]`. All six layers
 2. If textures appear but quality lags, investigate remaining 2.5D paths
    (MDA, reference, multiview, DINO) — these were disabled in the above
    plain-UNet validation but re-engaged during actual inference.
+
+## VAE encoder downsample padding (fixed)
+
+The "VAE encode" row above originally only covered the weights. The forward
+pass was not compared and was wrong: the encoder `Downsample2D` used a
+symmetric `padding=1`, while diffusers builds it with `padding=0` and pads
+bottom/right only (`F.pad(x, (0, 1, 0, 1))`). Output shapes are identical, so
+nothing failed, but every stage read its window one pixel early.
+
+Symptom: latents encoded 1 + 2 + 4 = 7 px down-right of the input. The UNet
+is conditioned on the encoded normal/position maps, so it painted every view
+7 px (at 512) off the mesh silhouette, and the bake smeared background grey
+and neighbouring colours along every edge.
+
+Check: encode then decode any image and measure the translation
+(`cv2.phaseCorrelate`). Before: (7.1, 7.1) px. After: (0.0, 0.0) px.

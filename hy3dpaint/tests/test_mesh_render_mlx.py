@@ -330,6 +330,41 @@ class TestBackProject:
         assert filled > 0, "back_project should fill some texture pixels"
 
 
+class TestErodeBoundary:
+    """``_erode_boundary`` must only drop pixels near the silhouette / depth edges.
+
+    Reference: ``MeshRender.back_project`` binarizes an exact box convolution
+    (``F.conv2d(...) > 0``). An FFT-based filter leaves ~1e-13 noise deep
+    inside the mask, which a ``<= 0`` test turns into large rejected blocks.
+    """
+
+    @pytest.mark.parametrize("kernel_size", [2, 4, 8])
+    def test_interior_is_kept_and_boundary_band_dropped(self, kernel_size):
+        size = 2048
+        mask = np.zeros((size, size, 1), dtype=np.float32)
+        mask[300:1700, 400:1600] = 1.0
+        sketch = np.zeros((size, size, 1), dtype=np.float32)
+
+        out = MeshRenderMLX._erode_boundary(mask.copy(), sketch, kernel_size)[..., 0]
+
+        expected = np.zeros((size, size), dtype=np.float32)
+        expected[300 + kernel_size:1700 - kernel_size,
+                 400 + kernel_size:1600 - kernel_size] = 1.0
+        np.testing.assert_array_equal(out, expected)
+
+    def test_depth_edges_drop_a_band(self):
+        size, kernel_size = 512, 8
+        mask = np.ones((size, size, 1), dtype=np.float32)
+        sketch = np.zeros((size, size, 1), dtype=np.float32)
+        sketch[:, 256] = 1.0
+
+        out = MeshRenderMLX._erode_boundary(mask.copy(), sketch, kernel_size)[..., 0]
+
+        expected = np.ones((size, size), dtype=np.float32)
+        expected[:, 256 - kernel_size:256 + kernel_size + 1] = 0.0
+        np.testing.assert_array_equal(out, expected)
+
+
 class TestBakeTexture:
     def test_multi_view_bake(self):
         renderer = MeshRenderMLX(

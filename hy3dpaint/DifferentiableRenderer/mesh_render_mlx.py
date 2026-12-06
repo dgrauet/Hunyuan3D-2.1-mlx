@@ -753,16 +753,23 @@ class MeshRenderMLX:
         if kernel_size <= 0:
             return mask_np
         ks = kernel_size * 2 + 1
-        kernel = np.ones((ks, ks), dtype=np.float32)
+        kernel = np.ones((ks, ks), dtype=np.uint8)
+
+        # Reference: binarized box convolution, ``F.conv2d(x, ones) > 0``,
+        # i.e. a morphological dilation. Use cv2.dilate, which is exact:
+        # cv2.filter2D switches to an FFT for kernels >= 11x11 and leaves
+        # ~1e-13 noise far from any edge, so thresholding its output at 0
+        # rejects large blocks of pixels deep inside the silhouette.
 
         # Erode visible mask: pixels near background become unreliable
-        inv = 1.0 - mask_np[..., 0]
-        eroded = cv2.filter2D(inv, -1, kernel)
-        mask_np = mask_np * (eroded <= 0).astype(np.float32)[..., None]
+        background = (mask_np[..., 0] <= 0).astype(np.uint8)
+        near_background = cv2.dilate(background, kernel)
+        mask_np = mask_np * (near_background == 0).astype(np.float32)[..., None]
 
         # Also exclude pixels near depth edges
-        sketch_dilated = cv2.filter2D(sketch_np[..., 0], -1, kernel)
-        mask_np = mask_np * (sketch_dilated < 0.5).astype(np.float32)[..., None]
+        edges = (sketch_np[..., 0] > 0).astype(np.uint8)
+        near_edge = cv2.dilate(edges, kernel)
+        mask_np = mask_np * (near_edge == 0).astype(np.float32)[..., None]
         return mask_np
 
     def back_project(self, image, elev, azim, camera_distance=None,

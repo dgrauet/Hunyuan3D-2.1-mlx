@@ -99,7 +99,7 @@ Stage 2 (paint) adds a few GB peak for the UNet + VAE + DINOv2, all running in f
 - ✅ **Stage 2** (PBR texture synthesis): fully ported to MLX, full UNet match within 1.17e-5 vs PyTorch
   - Metal rasterizer, UNet 2.5D with dual-stream reference attention, VAE, DINOv2, v_prediction scheduler
   - **Cosine-weighted bake blend** (PT-parity `fast_bake_texture`) smooths across face seams
-  - **Mesh-aware vertex-color propagation + face barycentric raster**, `cv2.INPAINT_NS` (PT-parity), plus an EDT nearest-fill post-pass that pads UV gutters so 3D viewers doing bilinear sampling across island boundaries never pull in the atlas background
+  - **Mesh-aware UV inpainting** as in the reference: `meshVerticeInpaint` (Python port of `mesh_inpaint_processor.cpp`, vertex-color propagation along mesh edges) followed by `cv2.INPAINT_NS`
   - **RealESRGAN x4 super-resolution** in MLX (512² → 2048² per view before bake)
   - **GLB export**: PBRMaterial with sRGB `baseColorTexture`, `metallicRoughnessTexture` (glTF channel order), `doubleSided=true`
   - All pipeline defaults now match the PyTorch reference exactly (see porting principle in `docs/forward_pass.md`)

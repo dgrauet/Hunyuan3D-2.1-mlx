@@ -124,18 +124,14 @@ unified memory.
                               ▼
                 ┌────────────────────────────────────────┐
                 │  uv_inpaint (mesh-aware)                │
-                │  1. mesh_vertex_inpaint (Python port    │
-                │     of meshVerticeInpaint):              │
+                │  1. meshVerticeInpaint (Python port of  │
+                │     mesh_inpaint_processor.cpp):        │
                 │       - seed vtx_color from texels      │
                 │       - propagate via 3D adjacency      │
-                │       - face barycentric raster +4 px   │
-                │         conservative margin             │
-                │  2. cv2.INPAINT_NS radius=3 (PT parity) │
-                │  3. EDT nearest-fill post-pass          │
-                │     (MLX-specific: pads UV gutters so   │
-                │      3D viewers doing bilinear sampling │
-                │      across island edges don't pull in  │
-                │      atlas background → no black lines) │
+                │       - stamp each vertex on its texel  │
+                │  2. cv2.INPAINT_NS radius=3 fills the   │
+                │     rest of the atlas                   │
+                │  (same two steps as PT uv_inpaint)      │
                 └─────────────┬──────────────────────────┘
                               │
                               ▼

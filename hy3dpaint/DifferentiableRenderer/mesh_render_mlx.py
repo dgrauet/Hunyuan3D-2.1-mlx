@@ -1070,75 +1070,40 @@ class MeshRenderMLX:
 
         return self.fast_bake_texture(textures, cos_maps)
 
-    def uv_inpaint(self, texture, mask, method="NS", vertex_inpaint=True):
-        """Inpaint missing regions in UV texture.
-
-        Two-pass pipeline matching PyTorch's bake flow:
-          1. Mesh-aware vertex-color propagation + face-bary rasterization
-             (fills most of the UV islands using 3D adjacency).
-          2. Gutter fill for the remaining empty texels.
-
-        For step 2 the default ``"edt"`` mode copies each gutter texel from
-        its nearest painted texel via ``scipy.ndimage.distance_transform_edt``.
-        It's deterministic and never blends colors across distant UV islands —
-        unlike ``"NS"`` (cv2.INPAINT_NS) which diffuses and tends to mix
-        unrelated islands together when they happen to be 2D-close in atlas
-        space.
+    def uv_inpaint(self, texture, mask, vertex_inpaint=True, method="NS", return_float=False):
+        """Inpaint missing regions in UV texture using mesh-aware and traditional methods.
 
         Args:
-            texture: (H, W, C) numpy array in [0, 1].
-            mask: (H, W) or (H, W, 1) numpy uint8, 255=keep, 0=inpaint.
-            method: "edt" (default, EDT nearest-fill) or "NS" (cv2 NS).
-            vertex_inpaint: Run the mesh-aware propagation pass first.
+            texture: Input texture as mx.array, numpy array, or PIL Image
+            mask: Binary mask indicating regions to inpaint (1 = keep, 0 = inpaint)
+            vertex_inpaint: Whether to use mesh vertex connectivity for inpainting
+            method: Inpainting method ("NS" for Navier-Stokes)
+            return_float: Whether to return float values (False returns uint8)
 
         Returns:
-            (H, W, C) numpy uint8 array.
+            Inpainted texture as numpy array
         """
-        if isinstance(texture, mx.array):
-            texture = np.array(texture)
-
-        if mask.ndim == 3:
-            mask = mask[..., 0]
-        if mask.dtype != np.uint8:
-            mask = (mask * 255).astype(np.uint8)
-
-        tex_f = np.clip(texture, 0, 1).astype(np.float32)
-
-        if vertex_inpaint and self.vtx_uv is not None and self.uv_idx is not None:
-            from .mesh_inpaint_py import mesh_vertex_inpaint
-            tex_f, mask = mesh_vertex_inpaint(
-                tex_f, mask,
-                np.asarray(self.vtx_pos), np.asarray(self.vtx_uv),
-                np.asarray(self.pos_idx), np.asarray(self.uv_idx),
-            )
-
-        if method == "edt":
-            from scipy.ndimage import distance_transform_edt
-            painted = mask > 0
-            if painted.any():
-                idx = distance_transform_edt(
-                    ~painted, return_distances=False, return_indices=True,
-                )
-                tex_f = tex_f[idx[0], idx[1]]
-            return (np.clip(tex_f, 0, 1) * 255).astype(np.uint8)
-
-        # cv2.INPAINT_NS for near-field fill (PT parity), then an explicit
-        # EDT edge-padding pass for UV gutter. NS's 3-px radius is smaller
-        # than typical UV-island spacing in a 2048^2 atlas, so 3D viewers
-        # doing bilinear texture sampling across island boundaries read
-        # the NS-smoothed (near-black) gutter and display thin wireframe
-        # lines on the mesh. EDT pads every unpainted texel with the
-        # nearest painted color — this is the standard post-bake step in
-        # production UV pipelines and never affects texels that are
-        # visible in 3D (painted).
         import cv2
-        from scipy.ndimage import distance_transform_edt
-        texture_u8 = (np.clip(tex_f, 0, 1) * 255).astype(np.uint8)
-        inpainted = cv2.inpaint(texture_u8, 255 - mask, 3, cv2.INPAINT_NS)
-        painted = mask > 0
-        if painted.any() and (~painted).any():
-            idx = distance_transform_edt(
-                ~painted, return_distances=False, return_indices=True,
-            )
-            inpainted = inpainted[idx[0], idx[1]]
-        return inpainted
+        from PIL import Image as PILImage
+
+        from .mesh_inpaint_py import meshVerticeInpaint
+
+        if isinstance(texture, mx.array):
+            texture_np = np.array(texture)
+        elif isinstance(texture, np.ndarray):
+            texture_np = texture
+        elif isinstance(texture, PILImage.Image):
+            texture_np = np.array(texture) / 255.0
+
+        if isinstance(mask, mx.array):
+            mask = (np.array(mask.squeeze(-1)) * 255).astype(np.uint8)
+
+        if vertex_inpaint:
+            vtx_pos, pos_idx, vtx_uv, uv_idx = self.get_mesh()
+            texture_np, mask = meshVerticeInpaint(texture_np, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+
+        if method == "NS":
+            texture_np = cv2.inpaint((texture_np * 255).astype(np.uint8), 255 - mask, 3, cv2.INPAINT_NS)
+            assert return_float == False
+
+        return texture_np

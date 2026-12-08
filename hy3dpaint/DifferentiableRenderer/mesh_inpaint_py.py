@@ -1,258 +1,337 @@
-"""Pure-Python port of meshVerticeInpaint (mesh-aware texture inpainting).
+"""Python port of ``mesh_inpaint_processor.cpp`` (mesh-aware texture inpainting).
 
-The PyTorch pipeline uses a C++ extension (mesh_inpaint_processor.cpp) that
-first propagates colors across the mesh's vertex graph, *then* falls back to
-cv2.inpaint. Without step 1, cv2.inpaint must fill huge UV-atlas gaps using
-only 2D neighborhood info and produces noisy bleeding.
+The reference builds a pybind11 extension with ``compile_mesh_painter.sh``.
+This module transposes it function by function, with the same names and the
+same traversal order, so the MLX pipeline needs no C++ toolchain.
 
-Algorithm:
-  1. Build vertex adjacency graph from face connectivity.
-  2. Seed each vertex's color from the texel it lands on (if that texel is
-     already painted by back-projection).
-  3. For each uncolored vertex, average colors from colored neighbors using
-     inverse-square-distance weights. Iterate until convergence.
-  4. Rasterize each face into UV space and fill every interior texel with
-     barycentric-interpolated vertex color (this is the dense step that the
-     vertex-only stamping was missing).
+``meshVerticeInpaint`` reads a color for every vertex from the painted texel
+it lands on, propagates colors to the unpainted vertices along the mesh
+edges, and stamps each colored vertex back on its texel. It writes one texel
+per face corner and nothing else: face interiors are left to the
+``cv2.inpaint`` call that follows in ``uv_inpaint``.
 
-The remaining gaps are left to cv2.inpaint.
+Two things differ from the C++ and neither changes the algorithm:
+
+- Loops over face corners that carry no dependency between iterations are
+  NumPy operations. Where the reference overwrites sequentially, the last
+  write is selected explicitly.
+- The vertex sweeps accumulate in double precision; the reference uses
+  ``float``. Edge weights are rounded to ``float`` like the reference. Stamped
+  colors agree to about 1e-6.
 """
 
-from typing import Tuple
+from collections import deque
+from typing import List, Tuple
 
 import numpy as np
 
 
-def _build_vertex_graph(pos_idx: np.ndarray, vtx_num: int) -> list:
-    """For each vertex, list of connected vertex indices (via face edges)."""
-    G = [[] for _ in range(vtx_num)]
-    for i in range(pos_idx.shape[0]):
+class MeshData:
+    """Inputs cast to the element types the reference declares."""
+
+    def __init__(self, texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx):
+        self.texture = np.asarray(texture, dtype=np.float32)
+        self.texture_height, self.texture_width, self.texture_channel = self.texture.shape
+        # The reference indexes the mask as a flat (height * width) buffer.
+        self.mask = np.asarray(mask, dtype=np.uint8).reshape(
+            self.texture_height, self.texture_width
+        )
+
+        self.vtx_pos = np.asarray(vtx_pos, dtype=np.float32)
+        self.vtx_num = self.vtx_pos.shape[0]
+        self.vtx_uv = np.asarray(vtx_uv, dtype=np.float32)
+        self.pos_idx = np.asarray(pos_idx, dtype=np.int32)
+        self.uv_idx = np.asarray(uv_idx, dtype=np.int32)
+
+
+def _round(x: np.ndarray) -> np.ndarray:
+    """C ``round``: halfway cases away from zero, as an integer array."""
+    magnitude = np.abs(x)
+    floor = np.floor(magnitude)
+    # magnitude - floor is exact, unlike magnitude + 0.5.
+    rounded = floor + (magnitude - floor >= 0.5)
+    return (np.sign(x) * rounded).astype(np.int64)
+
+
+def _last_occurrence(keys: np.ndarray) -> np.ndarray:
+    """Index of the last occurrence of every distinct value in ``keys``."""
+    _, first_reversed = np.unique(keys[::-1], return_index=True)
+    return len(keys) - 1 - first_reversed
+
+
+def calculateUVCoordinates(vtx_uv_idx, data: MeshData) -> Tuple[np.ndarray, np.ndarray]:
+    """Texel ``(row, col)`` of the given UV vertices.
+
+    The column product is a ``float`` and the row product a ``double``, like
+    the reference expressions.
+    """
+    vtx_uv = data.vtx_uv[vtx_uv_idx]
+    uv_v = _round(vtx_uv[..., 0] * np.float32(data.texture_width - 1))
+    uv_u = _round((1.0 - vtx_uv[..., 1].astype(np.float64)) * (data.texture_height - 1))
+    return uv_u, uv_v
+
+
+def calculateDistanceWeight(vtx_0: np.ndarray, vtx1: np.ndarray) -> np.ndarray:
+    """Inverse squared distance, the distance clamped at 1e-4."""
+    diff = (vtx_0 - vtx1).astype(np.float64)
+    dist_weight = (
+        1.0 / np.maximum(np.sqrt((diff * diff).sum(axis=-1)), 1E-4)
+    ).astype(np.float32)
+    return dist_weight * dist_weight
+
+
+def buildGraph(data: MeshData) -> List[List[int]]:
+    """Outgoing edges of every vertex, in face order.
+
+    Each face adds the directed edges of its winding only; a closed mesh
+    gets the opposite direction from the neighbouring face.
+    """
+    G = [[] for _ in range(data.vtx_num)]
+    for face in data.pos_idx.tolist():
         for k in range(3):
-            v0 = int(pos_idx[i, k])
-            v1 = int(pos_idx[i, (k + 1) % 3])
-            G[v0].append(v1)
+            G[face[k]].append(face[(k + 1) % 3])
     return G
 
 
-def _seed_vertex_colors(
-    texture: np.ndarray, mask: np.ndarray, vtx_uv: np.ndarray,
-    pos_idx: np.ndarray, uv_idx: np.ndarray, V: int,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Read each vertex's color from its painted UV texels.
+def _edgeWeights(data: MeshData, G: List[List[int]]) -> List[List[float]]:
+    """``calculateDistanceWeight`` of every edge of ``G``.
 
-    A 3D vertex can show up in several UV islands (UV unwrapping splits along
-    seams). Each island gives a potentially different color. We average all
-    painted readings per 3D vertex instead of taking the last write — last-
-    write-wins introduces visible stripes on faces where one UV vertex was
-    seeded from view A and another from view B with slightly different
-    diffusion output.
+    The reference recomputes the weight at each visit. It only depends on the
+    two endpoints, so compute all of them once.
     """
-    H, W, C = texture.shape
-
-    flat_uv_idx = uv_idx.reshape(-1)
-    uv_xy = vtx_uv[flat_uv_idx]
-    cols = np.clip(np.round(uv_xy[:, 0] * (W - 1)).astype(np.int64), 0, W - 1)
-    rows = np.clip(np.round(uv_xy[:, 1] * (H - 1)).astype(np.int64), 0, H - 1)
-
-    flat_pos = pos_idx.reshape(-1)
-    painted = mask[rows, cols] > 0
-    colors = texture[rows, cols]
-
-    valid_v = flat_pos[painted]
-    valid_c = colors[painted]
-
-    vtx_color = np.zeros((V, C), dtype=np.float32)
-    vtx_count = np.zeros(V, dtype=np.float32)
-    np.add.at(vtx_color, valid_v, valid_c)
-    np.add.at(vtx_count, valid_v, 1.0)
-
-    vtx_mask = (vtx_count > 0).astype(np.float32)
-    nonzero = vtx_count > 0
-    vtx_color[nonzero] /= vtx_count[nonzero, None]
-    return vtx_color, vtx_mask
+    degree = np.array([len(connected) for connected in G], dtype=np.int64)
+    if degree.sum() == 0:
+        return [[] for _ in G]
+    source = np.repeat(np.arange(data.vtx_num), degree)
+    target = np.concatenate([np.asarray(connected, dtype=np.int64) for connected in G])
+    weights = calculateDistanceWeight(data.vtx_pos[source], data.vtx_pos[target]).tolist()
+    offsets = np.concatenate([[0], np.cumsum(degree)]).tolist()
+    return [weights[offsets[i]:offsets[i + 1]] for i in range(data.vtx_num)]
 
 
-def _propagate_colors(
-    vtx_color: np.ndarray, vtx_mask: np.ndarray,
-    vtx_pos: np.ndarray, G: list,
-) -> None:
-    """Smooth uncolored vertices using inverse-square-dist weighted neighbors.
+def initializeVertexDataGeneric(data: MeshData, mask_value=1.0):
+    """Seed the vertex colors from the painted texels.
 
-    Modifies vtx_color, vtx_mask in place.
+    Returns ``(vtx_mask, vtx_color, uncolored_vtxs)``. A vertex reached
+    through several face corners keeps the color of the last painted one, and
+    is queued in ``uncolored_vtxs`` once per unpainted corner, even if another
+    corner painted it.
     """
-    V, C = vtx_color.shape
+    vtx_idx = data.pos_idx.reshape(-1)
+    uv_u, uv_v = calculateUVCoordinates(data.uv_idx.reshape(-1), data)
+    painted = data.mask[uv_u, uv_v] > 0
+
+    vtx_mask = np.zeros(data.vtx_num, dtype=np.asarray(mask_value).dtype)
+    vtx_color = np.zeros((data.vtx_num, data.texture_channel), dtype=np.float32)
+
+    corners = np.nonzero(painted)[0]
+    corners = corners[_last_occurrence(vtx_idx[corners])]
+    vtx_mask[vtx_idx[corners]] = mask_value
+    vtx_color[vtx_idx[corners]] = data.texture[uv_u[corners], uv_v[corners]]
+
+    uncolored_vtxs = vtx_idx[~painted].tolist()
+    return vtx_mask, vtx_color, uncolored_vtxs
+
+
+def performSmoothingAlgorithm(data: MeshData, G, vtx_mask, vtx_color, uncolored_vtxs,
+                              colored_value) -> None:
+    """Sweep the queued vertices until no new one gets a color.
+
+    Every queued vertex takes the inverse-square-distance average of its
+    colored neighbours, in place, so a vertex colored earlier in a sweep
+    feeds the ones after it. Updates ``vtx_mask`` and ``vtx_color``.
+
+    Both reference instantiations treat ``mask > 0`` as colored; they differ
+    in the value written for a newly colored vertex, ``colored_value``.
+    """
+    weights = _edgeWeights(data, G)
+    mask = vtx_mask.tolist()
+    color = vtx_color.tolist()
+    channels = range(data.texture_channel)
+
     smooth_count = 2
-    last_uncolored = -1
-    uncolored = np.where(vtx_mask == 0)[0].tolist()
+    last_uncolored_vtx_count = 0
 
-    while smooth_count > 0 and uncolored:
-        next_uncolored = []
-        for v in uncolored:
-            if vtx_mask[v] > 0:
-                continue
-            p0 = vtx_pos[v]
-            acc = np.zeros(C, dtype=np.float32)
-            tw = 0.0
-            for vn in G[v]:
-                if vtx_mask[vn] > 0:
-                    d = np.linalg.norm(vtx_pos[vn] - p0)
-                    w = 1.0 / max(d, 1e-4)
-                    w = w * w
-                    acc += vtx_color[vn] * w
-                    tw += w
-            if tw > 0:
-                vtx_color[v] = acc / tw
-                vtx_mask[v] = 1.0
+    while smooth_count > 0:
+        uncolored_vtx_count = 0
+
+        for vtx_idx in uncolored_vtxs:
+            sum_color = [0.0 for _ in channels]
+            total_weight = 0.0
+
+            for connected_idx, dist_weight in zip(G[vtx_idx], weights[vtx_idx]):
+                if mask[connected_idx] > 0:
+                    connected_color = color[connected_idx]
+                    for c in channels:
+                        sum_color[c] += connected_color[c] * dist_weight
+                    total_weight += dist_weight
+
+            if total_weight > 0.0:
+                color[vtx_idx] = [s / total_weight for s in sum_color]
+                mask[vtx_idx] = colored_value
             else:
-                next_uncolored.append(v)
+                uncolored_vtx_count += 1
 
-        if len(next_uncolored) == last_uncolored:
+        if last_uncolored_vtx_count == uncolored_vtx_count:
             smooth_count -= 1
         else:
             smooth_count += 1
-        last_uncolored = len(next_uncolored)
-        uncolored = next_uncolored
+        last_uncolored_vtx_count = uncolored_vtx_count
+
+    vtx_mask[:] = mask
+    vtx_color[:] = color
 
 
-def _rasterize_face_with_colors(
-    tex: np.ndarray, msk: np.ndarray,
-    uv0: np.ndarray, uv1: np.ndarray, uv2: np.ndarray,
-    c0: np.ndarray, c1: np.ndarray, c2: np.ndarray,
-    margin: float = 0.0,
-) -> None:
-    """Fill UNPAINTED texels inside a UV triangle with bary-interpolated colors.
+def performForwardPropagation(data: MeshData, G, vtx_mask, vtx_color, active_vtxs) -> None:
+    """Flood colors outwards from ``active_vtxs``, one ring per wave.
 
-    Only writes to texels where ``msk == 0``. Texels that were already painted
-    by back-projection keep their per-view color — overwriting them with a
-    smoothed bary-interp blend reintroduces the noise we're trying to avoid.
-
-    The optional ``margin`` parameter expands the rasterized region by N
-    pixels outside the strict triangle (conservative rasterization). This
-    extends each face's color into adjacent gutter texels so mipmap
-    downsampling and bilinear sampling at island edges don't pull in colors
-    from unrelated UV islands → reduces visible color bleeding on the
-    rendered mesh.
-
-    Modifies tex, msk in place.
+    While a vertex is being reached its mask holds minus the sum of the
+    weights received. Updates ``vtx_mask`` and ``vtx_color``.
     """
-    H, W, _ = tex.shape
+    weights = _edgeWeights(data, G)
+    mask = vtx_mask.tolist()
+    color = vtx_color.tolist()
+    channels = range(data.texture_channel)
 
-    p0 = np.array([uv0[0] * (W - 1), uv0[1] * (H - 1)], dtype=np.float32)
-    p1 = np.array([uv1[0] * (W - 1), uv1[1] * (H - 1)], dtype=np.float32)
-    p2 = np.array([uv2[0] * (W - 1), uv2[1] * (H - 1)], dtype=np.float32)
+    while active_vtxs:
+        pending_active_vtxs = deque()
 
-    pad = int(np.ceil(margin)) + 1
-    x_min = max(int(np.floor(min(p0[0], p1[0], p2[0]))) - pad, 0)
-    x_max = min(int(np.ceil(max(p0[0], p1[0], p2[0]))) + pad, W - 1)
-    y_min = max(int(np.floor(min(p0[1], p1[1], p2[1]))) - pad, 0)
-    y_max = min(int(np.ceil(max(p0[1], p1[1], p2[1]))) + pad, H - 1)
-    if x_max < x_min or y_max < y_min:
-        return
+        while active_vtxs:
+            vtx_idx = active_vtxs.popleft()
+            vtx_idx_color = color[vtx_idx]
 
-    xs, ys = np.meshgrid(
-        np.arange(x_min, x_max + 1), np.arange(y_min, y_max + 1),
-        indexing="xy",
-    )
-    xs = xs.astype(np.float32) + 0.5
-    ys = ys.astype(np.float32) + 0.5
+            for connected_idx, dist_weight in zip(G[vtx_idx], weights[vtx_idx]):
+                if mask[connected_idx] > 0:
+                    continue
 
-    denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1])
-    if abs(denom) < 1e-9:
-        return
-    inv_denom = 1.0 / denom
-    w0 = ((p1[1] - p2[1]) * (xs - p2[0]) + (p2[0] - p1[0]) * (ys - p2[1])) * inv_denom
-    w1 = ((p2[1] - p0[1]) * (xs - p2[0]) + (p0[0] - p2[0]) * (ys - p2[1])) * inv_denom
-    w2 = 1.0 - w0 - w1
+                connected_color = color[connected_idx]
+                for c in channels:
+                    connected_color[c] += vtx_idx_color[c] * dist_weight
 
-    # Conservative rasterization: include texels slightly outside the triangle.
-    # Negative threshold allows up to `margin / mean_edge_len` slack in bary.
-    if margin > 0:
-        # Approximate margin in barycentric units: 1 / sqrt(area_in_pixels)
-        area = abs(denom) * 0.5
-        slack = margin / max(np.sqrt(area), 1.0)
-        thresh = -slack
-    else:
-        thresh = 0.0
-    inside = (w0 >= thresh) & (w1 >= thresh) & (w2 >= thresh)
-    if not inside.any():
-        return
+                if mask[connected_idx] == 0:
+                    pending_active_vtxs.append(connected_idx)
+                mask[connected_idx] -= dist_weight
 
-    msk_window = msk[y_min:y_max + 1, x_min:x_max + 1]
-    fill = inside & (msk_window == 0)
-    if not fill.any():
-        return
+        while pending_active_vtxs:
+            vtx_idx = pending_active_vtxs.popleft()
 
-    # Clamp barycentric to [0,1] for color interp outside the strict triangle
-    bw0 = np.clip(w0[fill], 0, 1)[:, None]
-    bw1 = np.clip(w1[fill], 0, 1)[:, None]
-    bw2 = np.clip(w2[fill], 0, 1)[:, None]
-    s = bw0 + bw1 + bw2
-    bw0 /= s; bw1 /= s; bw2 /= s
-    interp = bw0 * c0 + bw1 * c1 + bw2 * c2
+            color[vtx_idx] = [value / -mask[vtx_idx] for value in color[vtx_idx]]
+            mask[vtx_idx] = 1.0
+            active_vtxs.append(vtx_idx)
 
-    rows_local, cols_local = np.where(fill)
-    rows_global = rows_local + y_min
-    cols_global = cols_local + x_min
-    tex[rows_global, cols_global] = interp
-    msk[rows_global, cols_global] = 255
+    vtx_mask[:] = mask
+    vtx_color[:] = color
 
 
-def mesh_vertex_inpaint(
+def createOutputArrays(data: MeshData, vtx_mask, vtx_color) -> Tuple[np.ndarray, np.ndarray]:
+    """Stamp every colored vertex on the texel of each of its face corners."""
+    # Copy original texture and mask to new arrays
+    new_texture = data.texture.copy()
+    new_mask = data.mask.copy()
+
+    vtx_idx = data.pos_idx.reshape(-1)
+    corners = np.nonzero(vtx_mask[vtx_idx] == 1.0)[0]
+    uv_u, uv_v = calculateUVCoordinates(data.uv_idx.reshape(-1)[corners], data)
+
+    # Several corners can land on one texel: the last one written stays.
+    last = _last_occurrence(uv_u * data.texture_width + uv_v)
+    new_texture[uv_u[last], uv_v[last]] = vtx_color[vtx_idx[corners[last]]]
+    new_mask[uv_u, uv_v] = 255
+
+    return new_texture, new_mask
+
+
+def createVertexColorOutput(data: MeshData, vtx_mask, vtx_color) -> Tuple[np.ndarray, np.ndarray]:
+    py_vtx_color = np.array(vtx_color, dtype=np.float32)
+    py_vtx_mask = np.array(vtx_mask).astype(np.uint8)
+
+    return py_vtx_color, py_vtx_mask
+
+
+def meshVerticeInpaint_smooth(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx):
+    data = MeshData(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+
+    vtx_mask, vtx_color, uncolored_vtxs = initializeVertexDataGeneric(data, np.float32(1.0))
+    G = buildGraph(data)
+
+    performSmoothingAlgorithm(data, G, vtx_mask, vtx_color, uncolored_vtxs, colored_value=1.0)
+
+    return createOutputArrays(data, vtx_mask, vtx_color)
+
+
+def meshVerticeInpaint_forward(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx):
+    data = MeshData(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+
+    vtx_mask, vtx_color, _ = initializeVertexDataGeneric(data, np.float32(1.0))
+    G = buildGraph(data)
+
+    active_vtxs = deque(np.nonzero(vtx_mask == 1.0)[0].tolist())
+
+    performForwardPropagation(data, G, vtx_mask, vtx_color, active_vtxs)
+
+    return createOutputArrays(data, vtx_mask, vtx_color)
+
+
+def meshVerticeInpaint(
     texture: np.ndarray,
     mask: np.ndarray,
     vtx_pos: np.ndarray,
     vtx_uv: np.ndarray,
     pos_idx: np.ndarray,
     uv_idx: np.ndarray,
+    method: str = "smooth",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Propagate colors across the mesh to fill UV gaps.
+    """Propagate texel colors across the mesh and stamp them on the vertices.
 
     Args:
-        texture: (H, W, C) float32 in [0, 1].
-        mask: (H, W) uint8, 255 = painted, 0 = unpainted.
-        vtx_pos: (V, 3) float32 vertex positions.
-        vtx_uv: (V_uv, 2) float32 UV coords (V already flipped by set_mesh).
-        pos_idx: (F, 3) int face->vertex indices.
-        uv_idx: (F, 3) int face->uv indices.
+        texture: (H, W, C) float texture in [0, 1].
+        mask: (H, W) uint8, > 0 where the texture is painted.
+        vtx_pos: (V, 3) vertex positions.
+        vtx_uv: (V_uv, 2) UV coordinates as returned by ``get_mesh`` (V up).
+        pos_idx: (F, 3) face -> vertex indices.
+        uv_idx: (F, 3) face -> UV vertex indices.
+        method: ``"smooth"`` (the pipeline default) or ``"forward"``.
 
     Returns:
-        Tuple (new_texture, new_mask).
+        ``(new_texture, new_mask)``: float32 and uint8 copies in which the
+        texel of every colored vertex is stamped and marked 255.
     """
-    tex = texture.copy()
-    msk = mask.copy()
-    V = vtx_pos.shape[0]
+    if method == "smooth":
+        return meshVerticeInpaint_smooth(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+    elif method == "forward":
+        return meshVerticeInpaint_forward(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+    else:
+        raise ValueError("Invalid method. Use 'smooth' or 'forward'.")
 
-    G = _build_vertex_graph(pos_idx, V)
-    vtx_color, vtx_mask = _seed_vertex_colors(
-        tex, msk, vtx_uv, pos_idx, uv_idx, V,
-    )
-    _propagate_colors(vtx_color, vtx_mask, vtx_pos, G)
 
-    # Two passes:
-    #   1. Strict bary fill of each face's UV interior (only unpainted texels).
-    #   2. Conservative dilation 2px outside each face for mipmap-safe edges.
-    for f in range(pos_idx.shape[0]):
-        v0, v1, v2 = int(pos_idx[f, 0]), int(pos_idx[f, 1]), int(pos_idx[f, 2])
-        if vtx_mask[v0] < 1.0 or vtx_mask[v1] < 1.0 or vtx_mask[v2] < 1.0:
-            continue
-        u0, u1, u2 = int(uv_idx[f, 0]), int(uv_idx[f, 1]), int(uv_idx[f, 2])
-        _rasterize_face_with_colors(
-            tex, msk,
-            vtx_uv[u0], vtx_uv[u1], vtx_uv[u2],
-            vtx_color[v0], vtx_color[v1], vtx_color[v2],
-            margin=0.0,
-        )
+def meshVerticeColor_smooth(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx):
+    data = MeshData(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
 
-    for f in range(pos_idx.shape[0]):
-        v0, v1, v2 = int(pos_idx[f, 0]), int(pos_idx[f, 1]), int(pos_idx[f, 2])
-        if vtx_mask[v0] < 1.0 or vtx_mask[v1] < 1.0 or vtx_mask[v2] < 1.0:
-            continue
-        u0, u1, u2 = int(uv_idx[f, 0]), int(uv_idx[f, 1]), int(uv_idx[f, 2])
-        _rasterize_face_with_colors(
-            tex, msk,
-            vtx_uv[u0], vtx_uv[u1], vtx_uv[u2],
-            vtx_color[v0], vtx_color[v1], vtx_color[v2],
-            margin=4.0,
-        )
+    vtx_mask, vtx_color, uncolored_vtxs = initializeVertexDataGeneric(data, np.int32(1))
+    G = buildGraph(data)
 
-    return tex, msk
+    performSmoothingAlgorithm(data, G, vtx_mask, vtx_color, uncolored_vtxs, colored_value=2)
+
+    return createVertexColorOutput(data, vtx_mask, vtx_color)
+
+
+def meshVerticeColor(
+    texture: np.ndarray,
+    mask: np.ndarray,
+    vtx_pos: np.ndarray,
+    vtx_uv: np.ndarray,
+    pos_idx: np.ndarray,
+    uv_idx: np.ndarray,
+    method: str = "smooth",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-vertex colors instead of a stamped texture.
+
+    Returns:
+        ``(vtx_color, vtx_mask)``: (V, C) float32 colors and a (V,) uint8 mask
+        holding 1 for vertices read from the texture, 2 for vertices colored
+        by the sweeps and 0 for the rest.
+    """
+    if method == "smooth":
+        return meshVerticeColor_smooth(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+    else:
+        raise ValueError("Invalid method. Use 'smooth' or 'forward'.")

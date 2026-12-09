@@ -187,3 +187,8 @@ mismatches in the same code went with it:
   wrong for a mesh with split UV islands);
 - `fast_bake_texture` had two extra merge modes (`face_wta`, `wta`) that the
   reference does not have and nothing used.
+
+End to end on `case_2` (same mesh, six views rendered from the textured
+result): the views differ from the tiled run by 1.0/255 on average over the
+foreground, 0.7% of its pixels by more than 20/255; Stage 2 takes 435 s
+(432 s before).

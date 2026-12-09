@@ -124,6 +124,8 @@ class Hunyuan3DPaintPipelineMLX:
         self.render = MeshRenderMLX(
             default_resolution=self.config.render_size,
             texture_size=self.config.texture_size,
+            bake_mode=self.config.bake_mode,
+            raster_mode=self.config.raster_mode,
         )
         self.view_processor = ViewProcessorMLX(self.config, self.render)
         self.load_models()
@@ -381,7 +383,7 @@ class Hunyuan3DPaintPipelineMLX:
 
         # --- Inpainting (OpenCV, CPU) ---
         texture = self.view_processor.texture_inpaint(texture, mask_np)
-        self.render.set_texture(texture)
+        self.render.set_texture(texture, force_set=True)
 
         if "mr" in enhance_images:
             texture_mr = self.view_processor.texture_inpaint(

@@ -192,3 +192,78 @@ End to end on `case_2` (same mesh, six views rendered from the textured
 result): the views differ from the tiled run by 1.0/255 on average over the
 foreground, 0.7% of its pixels by more than 20/255; Stage 2 takes 435 s
 (432 s before).
+
+## Renderer: `MeshRenderMLX` mirrors `MeshRender` (fixed)
+
+`mesh_render_mlx.py` had the reference's behavior on the path the pipeline
+takes but not its shape: other argument orders, missing parameters and
+methods, MLX-only constructor arguments and helpers. It is now a
+method-by-method port: same module-level names, same methods in the same
+order, same signatures (`TestMirrorsTheReference` reads both sources and
+compares them).
+
+`test_mesh_render_parity.py` runs the reference class itself, unmodified, on
+the torch CPU device, with the `custom_rasterizer` extension replaced by a
+stand-in built on the mlx-arsenal rasterizer, and compares every method on a
+bumpy sphere (642 vertices, 1280 faces): geometry, `extract_textiles`, the
+render modes and return types, `back_project` (`back_sample` and `linear`,
+face and vertex shading, with and without the unreliable band), the bakes,
+the texture setters and the grid-put functions. The two classes agree on
+every pixel: within 2e-5 on the renders and the bakes, within one 8-bit step
+on PIL outputs. It needs torch and trimesh, so it does not run in CI.
+
+Behavior that changed:
+
+- **Normals of small faces.** Face normals were `n / sqrt(n·n + 1e-12)`;
+  the reference uses `F.normalize` (`n / max(|n|, 1e-12)`). With a cross
+  product of norm 1e-6 the old normal had length 0.71. On the remeshed
+  `case_2` mesh (40,000 faces) the normal was shorter than 0.999 on 8.4% of
+  the faces, than 0.99 on 1.1% and than 0.9 on 0.19%. Two consequences:
+  - the normal maps that condition the diffusion were wrong on 1.8% of the
+    mesh pixels (98,372 of 5.5 M over the six 2048² views), with vectors as
+    short as 0.30; they are unit length now, and the position maps are
+    unchanged;
+  - the view cosine, a plain dot product where the reference calls
+    `F.cosine_similarity`, came out too low on those faces, and with it the
+    `cos ** bake_exp` weight and the 75° cutoff. The effect on the bake is
+    small: same painted mask, 0.001% of the texels change by more than
+    1/255 on the same input views.
+- **Argument order.** `render_normal`, `render_position` and `render_alpha`
+  took `resolution` before `camera_distance` and `center`; a positional call
+  written for the reference set the wrong parameters.
+- **Return types.** `return_type` defaults to `"th"` as in the reference and
+  returns an `mx.array`; `"np"` and `"pl"` are unchanged.
+- **Textures.** `set_texture`, `set_texture_mr` and `set_texture_normal`
+  quantize to 8 bits, resize to `texture_size` and convert to RGB unless
+  `force_set=True`, as the reference does; they used to store the array as
+  given. The pipeline now passes `force_set=True` for the albedo, like the
+  reference pipeline.
+- **`save_mesh(downsample=True)`** halves the metallic-roughness texture
+  too, not only the albedo.
+- **`back_project`** takes `method` and honors `bake_mode` (`"linear"` is
+  ported; `"mip-map"` fails on `self.vtx_map` exactly as it does upstream).
+  A view in which the mesh is not visible raises instead of returning zeros.
+- **Added**: `normalize_rgb`, `bg` in `uv_feature_map`, `render_uvpos`,
+  `render_sketch_from_geometry`, `convert_normal_map`, `color_rgb_to_srgb`,
+  `set_texture_normal`, `set_default_texture_resolution`, `get_face_num`,
+  `get_vertex_num`, `to`, the `raster_*` methods and the module-level
+  grid-put functions.
+- **Removed** (not in the reference): the `scale_factor`,
+  `bake_angle_thres` and `boundary_scale` constructor arguments, a file path
+  given to `load_mesh`, and the `_rasterize`, `_get_normals`,
+  `_erode_boundary` and `_vertex_normals_from_faces` helpers (vertex shading
+  now calls `trimesh.geometry.mean_vertex_normals` like the reference).
+
+- **Bake time.** `back_project` intersected its two index lists with
+  `np.intersect1d`, which hashes 10 M indices (7 s a call); the reference
+  uses `torch.isin`, ported as `np.isin`. One `back_project` at 4096² goes
+  from 9.4 s to 1.0 s, and a six-view bake from 58 s to 9.4 s.
+
+The differences that remain are marked `MLX:` in the code and listed in
+`docs/forward_pass.md`.
+
+End to end on `case_2` (same mesh): Stage 2 takes 351 s (435 s before), the
+two bakes accounting for the gain. The rendered views differ from the
+previous run by 1.4/255 on average over the foreground, 0.7% of its pixels
+by more than 20/255: the corrected normal maps change the diffusion input,
+so every view is regenerated slightly differently.

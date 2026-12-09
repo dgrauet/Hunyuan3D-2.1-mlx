@@ -259,6 +259,28 @@ to be found.
   impossible by construction, and SR comparisons must be perceptual,
   not max_abs.
 
+- **Renderer (`mesh_render_mlx.py`)**: a method-by-method port of
+  `MeshRender.py` (same names, order and signatures, checked by
+  `test_mesh_render_mlx.py::TestMirrorsTheReference`; same outputs,
+  checked against the reference class by `test_mesh_render_parity.py`).
+  What differs is marked `MLX:` in the code:
+  - Tensors of the bake path (`extract_textiles` buffers, `back_project`,
+    merging, stored textures) are numpy arrays, not `mx.array`: boolean
+    masks and scatter writes of data-dependent size have no MLX form.
+  - `save_mesh` exports through trimesh with a glTF `PBRMaterial`
+    (`mesh_utils_mlx.py`) instead of the hand-written OBJ/MTL and the
+    Blender GLB conversion, which need `bpy`.
+  - `back_project` returns `boundary_map` as (H, W, 1) with
+    `back_sample` too; the reference leaves it flat in that branch only.
+  - `color_rgb_to_srgb` accepts a PIL image; the reference's PIL branch
+    calls `torch.tesnor` and cannot run.
+  - `extract_textiles` skips the vertex normals the reference
+    interpolates and then overwrites on every covered texel.
+  - A view of constant depth normalizes to 0 instead of NaN, and
+    `fast_bake_texture` does not evaluate 0 / 0 for a view that covers
+    nothing; the results are the same.
+  - `device` and `to()` are kept for the signature and do nothing.
+
 ## Critical invariants (learned the hard way)
 
 Two classes of subtle bugs produced visibly degraded output for us; both
@@ -337,5 +359,6 @@ Other PT-parity traps to watch for when porting:
 | DINOv2 + ImageProjModel | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
 | UniPC scheduler (v_prediction) | `hy3dpaint/hunyuanpaintpbr_mlx/scheduler_mlx.py` |
 | Metal rasterizer + bake | `hy3dpaint/DifferentiableRenderer/mesh_render_mlx.py` |
+| Mesh load + trimesh PBR export | `hy3dpaint/DifferentiableRenderer/mesh_utils_mlx.py` |
 | Mesh-aware UV inpaint | `hy3dpaint/DifferentiableRenderer/mesh_inpaint_py.py` |
 | RealESRGAN super-res | `hy3dpaint/utils/image_super_utils_mlx.py` |

@@ -49,8 +49,8 @@ def main() -> None:
     normal_maps = []
     position_maps = []
     for i, az in enumerate(AZIMS):
-        n = renderer.render_normal(0, az, bg_color=(0.5, 0.5, 0.5))
-        p = renderer.render_position(0, az, bg_color=(0.5, 0.5, 0.5))
+        n = renderer.render_normal(0, az, bg_color=(0.5, 0.5, 0.5), return_type="np")
+        p = renderer.render_position(0, az, bg_color=(0.5, 0.5, 0.5), return_type="np")
         normal_maps.append(np.asarray(n, dtype=np.float32))
         position_maps.append(np.asarray(p, dtype=np.float32))
         Image.fromarray((n * 255).astype(np.uint8)).save(

@@ -20,6 +20,7 @@ from DifferentiableRenderer.camera_utils_mlx import (
 from DifferentiableRenderer.mesh_render_mlx import (
     MLXRasterizer,
     MeshRenderMLX,
+    _conv2d_ones_gt0,
 )
 
 
@@ -169,12 +170,12 @@ class TestMeshRenderMLX:
         self.renderer.set_mesh(verts, faces)
 
     def test_render_normal_shape(self):
-        result = self.renderer.render_normal(0, 0)
+        result = self.renderer.render_normal(0, 0, return_type="np")
         assert result.shape == (32, 32, 3)
         assert result.dtype == np.float32
 
     def test_render_normal_coverage(self):
-        result = self.renderer.render_normal(0, 0, bg_color=(1, 1, 1))
+        result = self.renderer.render_normal(0, 0, bg_color=(1, 1, 1), return_type="np")
         # The cube should cover a portion of the image
         # Background is (1,1,1) after normalization
         # Non-background pixels should differ from pure white
@@ -185,28 +186,28 @@ class TestMeshRenderMLX:
         assert coverage > total * 0.05, f"Too little normal coverage: {coverage}/{total}"
 
     def test_render_position_shape(self):
-        result = self.renderer.render_position(0, 0)
+        result = self.renderer.render_position(0, 0, return_type="np")
         assert result.shape == (32, 32, 3)
 
     def test_render_position_values_in_range(self):
-        result = self.renderer.render_position(0, 0, bg_color=(1, 1, 1))
+        result = self.renderer.render_position(0, 0, bg_color=(1, 1, 1), return_type="np")
         # Position values should be in [0, 1] range
         assert result.min() >= -0.01
         assert result.max() <= 1.01
 
     def test_render_alpha_shape(self):
-        result = self.renderer.render_alpha(0, 0)
+        result = self.renderer.render_alpha(0, 0, return_type="np")
         # Returns (1, H, W, 1) face indices matching original MeshRender
         assert result.shape == (1, 32, 32, 1)
 
     def test_render_alpha_face_indices(self):
-        result = self.renderer.render_alpha(0, 0)
+        result = self.renderer.render_alpha(0, 0, return_type="np")
         # Should contain face indices: 0 = background, >0 = face IDs
         assert result.dtype == np.int64
         assert (result >= 0).all()
 
     def test_render_alpha_has_coverage(self):
-        result = self.renderer.render_alpha(0, 0)
+        result = self.renderer.render_alpha(0, 0, return_type="np")
         covered = (result > 0).sum()
         assert covered > 0, "Cube should be visible from front"
 
@@ -214,8 +215,8 @@ class TestMeshRenderMLX:
         """Verify rendering from different elevations produces different results."""
         # Use elevation change (not azimuth) since a cube is rotationally
         # symmetric under 90-degree azimuth steps with face shading.
-        n1 = self.renderer.render_normal(0, 0)
-        n2 = self.renderer.render_normal(45, 0)
+        n1 = self.renderer.render_normal(0, 0, return_type="np")
+        n2 = self.renderer.render_normal(45, 0, return_type="np")
         diff = np.abs(n1 - n2).sum()
         assert diff > 1.0, "Different elevations should produce different normals"
 
@@ -230,7 +231,7 @@ class TestMeshRenderMLXTriangle:
         self.renderer.set_mesh(verts, faces, auto_center=True)
 
     def test_render_normal_nonzero(self):
-        result = self.renderer.render_normal(0, 0)
+        result = self.renderer.render_normal(0, 0, return_type="np")
         assert result.shape == (16, 16, 3)
         # Should have some non-background pixels
         bg = np.array([1.0, 1.0, 1.0])
@@ -438,9 +439,8 @@ class TestUvInpaint:
 
 class TestBackProject:
     def setup_method(self):
-        self.renderer = MeshRenderMLX(
-            default_resolution=32, texture_size=32, boundary_scale=0,
-        )
+        self.renderer = MeshRenderMLX(default_resolution=32, texture_size=32)
+        self.renderer.set_boundary_unreliable_scale(0)
         verts, faces, uv = _make_cube_with_uvs()
         self.renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
 
@@ -460,46 +460,67 @@ class TestBackProject:
         assert filled > 0, "back_project should fill some texture pixels"
 
 
-class TestErodeBoundary:
-    """``_erode_boundary`` must only drop pixels near the silhouette / depth edges.
+class TestConv2dOnesGt0:
+    """``_conv2d_ones_gt0`` stands in for ``F.conv2d(x, ones) > 0`` in ``back_project``.
 
-    Reference: ``MeshRender.back_project`` binarizes an exact box convolution
-    (``F.conv2d(...) > 0``). An FFT-based filter leaves ~1e-13 noise deep
-    inside the mask, which a ``<= 0`` test turns into large rejected blocks.
+    The reference binarizes an exact box convolution. An FFT-based filter
+    leaves ~1e-13 noise far from any edge, which a ``> 0`` test turns into
+    large blocks of rejected pixels.
     """
 
-    @pytest.mark.parametrize("kernel_size", [2, 4, 8])
-    def test_interior_is_kept_and_boundary_band_dropped(self, kernel_size):
+    @pytest.mark.parametrize("scale", [2, 4, 8])
+    def test_only_a_band_around_the_positive_pixels_is_set(self, scale):
         size = 2048
-        mask = np.zeros((size, size, 1), dtype=np.float32)
-        mask[300:1700, 400:1600] = 1.0
-        sketch = np.zeros((size, size, 1), dtype=np.float32)
+        kernel_size = scale * 2 + 1
+        x = np.zeros((size, size, 1), dtype=np.float32)
+        x[300:1700, 400:1600] = 1.0
 
-        out = MeshRenderMLX._erode_boundary(mask.copy(), sketch, kernel_size)[..., 0]
+        out = _conv2d_ones_gt0(x, kernel_size)
 
-        expected = np.zeros((size, size), dtype=np.float32)
-        expected[300 + kernel_size:1700 - kernel_size,
-                 400 + kernel_size:1600 - kernel_size] = 1.0
+        expected = np.zeros((size, size, 1), dtype=np.float32)
+        expected[300 - scale:1700 + scale, 400 - scale:1600 + scale] = 1.0
+        assert out.dtype == np.float32
         np.testing.assert_array_equal(out, expected)
 
-    def test_depth_edges_drop_a_band(self):
-        size, kernel_size = 512, 8
-        mask = np.ones((size, size, 1), dtype=np.float32)
-        sketch = np.zeros((size, size, 1), dtype=np.float32)
-        sketch[:, 256] = 1.0
-
-        out = MeshRenderMLX._erode_boundary(mask.copy(), sketch, kernel_size)[..., 0]
-
-        expected = np.ones((size, size), dtype=np.float32)
-        expected[:, 256 - kernel_size:256 + kernel_size + 1] = 0.0
+    def test_the_border_counts_as_zero(self):
+        x = np.zeros((16, 16, 1), dtype=np.float32)
+        x[0, 0] = 0.25
+        out = _conv2d_ones_gt0(x, 5)
+        expected = np.zeros((16, 16, 1), dtype=np.float32)
+        expected[:3, :3] = 1.0
         np.testing.assert_array_equal(out, expected)
+
+
+class TestBackProjectShrink:
+    """The unreliable band at the silhouette is left out of the bake."""
+
+    def _cos_map(self, scale):
+        renderer = MeshRenderMLX(default_resolution=64, texture_size=64)
+        renderer.set_boundary_unreliable_scale(scale)
+        uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+        verts = np.concatenate([uv - 0.5, np.zeros((4, 1), dtype=np.float32)], axis=1)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces, auto_center=False)
+        assert renderer.bake_unreliable_kernel_size == int(scale / 512 * 64)
+        image = np.ones((64, 64, 3), dtype=np.float32)
+        # The quad faces the camera placed at azim 180 after set_mesh's flip.
+        for azim in (0, 180):
+            _, cos_map, _ = renderer.back_project(image, 0, azim)
+            if (cos_map > 0).any():
+                return cos_map
+        raise AssertionError("the quad is visible from neither side")
+
+    def test_a_wider_band_leaves_fewer_texels(self):
+        full = (self._cos_map(0) > 0).sum()
+        shrunk = (self._cos_map(16) > 0).sum()
+        more = (self._cos_map(32) > 0).sum()
+        assert full > shrunk > more > 0
 
 
 class TestBakeTexture:
     def test_multi_view_bake(self):
-        renderer = MeshRenderMLX(
-            default_resolution=32, texture_size=32, boundary_scale=0,
-        )
+        renderer = MeshRenderMLX(default_resolution=32, texture_size=32)
+        renderer.set_boundary_unreliable_scale(0)
         verts, faces, uv = _make_cube_with_uvs()
         renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
 
@@ -516,9 +537,8 @@ class TestBakeTexture:
         assert filled > 0, "Baked texture should have some coverage"
 
     def test_coverage_increases_with_views(self):
-        renderer = MeshRenderMLX(
-            default_resolution=32, texture_size=32, boundary_scale=0,
-        )
+        renderer = MeshRenderMLX(default_resolution=32, texture_size=32)
+        renderer.set_boundary_unreliable_scale(0)
         verts, faces, uv = _make_cube_with_uvs()
         renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
 
@@ -581,7 +601,7 @@ class TestMeshManagement:
         renderer = MeshRenderMLX(default_resolution=32)
         verts, faces = _make_cube_mesh()
         renderer.set_mesh(verts, faces)
-        alpha = renderer.render_alpha(0, 0)
+        alpha = renderer.render_alpha(0, 0, return_type="np")
         assert alpha.shape == (1, 32, 32, 1)
         assert alpha.dtype == np.int64
         # Should have face indices > 0 for visible faces
@@ -592,18 +612,42 @@ class TestMeshManagement:
     def test_set_get_texture(self):
         renderer = MeshRenderMLX(default_resolution=16, texture_size=8)
         tex = np.random.rand(8, 8, 3).astype(np.float32)
-        renderer.set_texture(tex)
+        renderer.set_texture(tex, force_set=True)
         got = renderer.get_texture()
         np.testing.assert_array_equal(got, tex)
 
+    def test_set_texture_quantizes_and_resizes_unless_forced(self):
+        renderer = MeshRenderMLX(default_resolution=16, texture_size=8)
+        tex = np.random.rand(16, 16, 3).astype(np.float32)
+        renderer.set_texture(tex)
+        got = renderer.get_texture()
+        assert got.shape == (8, 8, 3)
+        assert got.dtype == np.float32
+        np.testing.assert_array_equal(got, np.round(got * 255) / np.float32(255))
+
+    def test_metallic_roughness_and_normal_textures(self):
+        renderer = MeshRenderMLX(default_resolution=16, texture_size=8)
+        assert renderer.get_texture_mr() == (None, None)
+        assert renderer.get_texture_normal() is None
+        mr = np.random.rand(8, 8, 3).astype(np.float32)
+        normal = np.random.rand(8, 8, 3).astype(np.float32)
+        renderer.set_texture_mr(mr, force_set=True)
+        renderer.set_texture_normal(normal, force_set=True)
+        metallic, roughness = renderer.get_texture_mr()
+        np.testing.assert_array_equal(metallic, np.repeat(mr[..., 0:1], 3, axis=2))
+        np.testing.assert_array_equal(roughness, np.repeat(mr[..., 1:2], 3, axis=2))
+        np.testing.assert_array_equal(renderer.get_texture_normal(), normal)
+
     def test_get_mesh_roundtrip(self):
         renderer = MeshRenderMLX(default_resolution=16)
-        verts, faces = _make_cube_mesh()
-        renderer.set_mesh(verts, faces, auto_center=False)
-        vtx_out, idx_out, _, _ = renderer.get_mesh(normalize=True)
-        # After set_mesh + get_mesh, geometry should survive the roundtrip
-        assert vtx_out.shape == verts.shape
-        assert idx_out.shape == faces.shape
+        verts, faces, uv = _make_cube_with_uvs()
+        renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
+        vtx_out, idx_out, uv_out, uv_idx_out = renderer.get_mesh(normalize=False)
+        # set_mesh's flips, centering and scaling are undone
+        np.testing.assert_allclose(vtx_out, verts, atol=1e-6)
+        np.testing.assert_array_equal(idx_out, faces)
+        np.testing.assert_allclose(uv_out, uv, atol=1e-6)
+        np.testing.assert_array_equal(uv_idx_out, faces)
 
     def test_render_normal_pil(self):
         from PIL import Image as PILImage
@@ -628,9 +672,9 @@ class TestViewProcessorMLX:
         class FakeConfig:
             bake_exp = 4
 
-        self.renderer = MeshRenderMLX(
-            default_resolution=32, texture_size=32, boundary_scale=0,
-        )
+        self.renderer = MeshRenderMLX(default_resolution=32, texture_size=32)
+
+        self.renderer.set_boundary_unreliable_scale(0)
         verts, faces, uv = _make_cube_with_uvs()
         self.renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
         self.vp = ViewProcessorMLX(FakeConfig(), self.renderer)
@@ -670,3 +714,62 @@ class TestViewProcessorMLX:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# Structure: mesh_render_mlx.py mirrors MeshRender.py
+# ---------------------------------------------------------------------------
+
+class TestMirrorsTheReference:
+    """Read both sources: the reference cannot be imported without torch."""
+
+    RENDERER_DIR = os.path.join(os.path.dirname(__file__), "..", "DifferentiableRenderer")
+    # Stand-ins for what the reference gets from custom_rasterizer and torch.nn.functional.
+    MLX_ONLY = {
+        "MLXRasterizer", "_normalize", "_cosine_similarity", "_conv2d_ones_gt0",
+        "_max_pool2d_3x3", "_interpolate_bilinear",
+    }
+    INIT_DEFAULTS = {"raster_mode": ("'cr'", "'mlx'"), "device": ("'cuda'", "'gpu'")}
+
+    @classmethod
+    def _parse(cls, filename):
+        import ast
+
+        with open(os.path.join(cls.RENDERER_DIR, filename)) as f:
+            tree = ast.parse(f.read())
+        names, methods = [], {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.append(node.name)
+            if isinstance(node, ast.ClassDef) and node.name in ("MeshRender", "MeshRenderMLX"):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef):
+                        args = item.args
+                        defaults = [None] * (len(args.args) - len(args.defaults)) + [
+                            ast.unparse(d) for d in args.defaults
+                        ]
+                        methods[item.name] = list(zip([a.arg for a in args.args], defaults))
+        return names, methods
+
+    def test_module_level_names_in_the_same_order(self):
+        ref_names, _ = self._parse("MeshRender.py")
+        new_names, _ = self._parse("mesh_render_mlx.py")
+        ref_names[ref_names.index("MeshRender")] = "MeshRenderMLX"
+        assert [n for n in new_names if n not in self.MLX_ONLY] == ref_names
+        assert self.MLX_ONLY <= set(new_names)
+
+    def test_methods_in_the_same_order(self):
+        _, ref = self._parse("MeshRender.py")
+        _, new = self._parse("mesh_render_mlx.py")
+        assert list(new) == list(ref)
+
+    def test_method_signatures(self):
+        _, ref = self._parse("MeshRender.py")
+        _, new = self._parse("mesh_render_mlx.py")
+        for name, ref_params in ref.items():
+            if name == "__init__":
+                ref_params = [
+                    (p, self.INIT_DEFAULTS[p][1]) if p in self.INIT_DEFAULTS else (p, d) for p, d in ref_params
+                ]
+                assert all(dict(ref[name])[p] == d[0] for p, d in self.INIT_DEFAULTS.items())
+            assert new[name] == ref_params, name

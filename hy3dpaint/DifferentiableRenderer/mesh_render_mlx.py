@@ -252,70 +252,16 @@ class MeshRenderMLX:
         pos_clip = transform_pos(self.camera_proj_mat, pos_camera)   # (1, N, 4)
         return pos_camera, pos_clip, resolution
 
-    def _rasterize(self, pos_clip, resolution):
-        """Run rasterization, return packed rast_out (1, H, W, 4)."""
-        findices, bary = self.raster.rasterize(
-            pos_clip, self.pos_idx, resolution
-        )
-        # Pack [bary(3) | findices(1)] -> (1, H, W, 4)
-        rast_out = mx.concatenate(
-            [bary, mx.expand_dims(findices.astype(mx.float32), axis=-1)],
-            axis=-1,
-        )
-        return mx.expand_dims(rast_out, axis=0)
+    def _rasterize(self, pos_clip, resolution, tri=None):
+        """Run rasterization, return packed rast_out (1, H, W, 4).
 
-    def _rasterize_tiled(self, pos_clip, resolution, tiles=4):
-        """Tile rasterization across clip-space quadrants.
-
-        At 4096² the single-dispatch raster exceeds Metal's command-buffer
-        budget. Split clip space into ``tiles`` × ``tiles`` regions; for
-        each region, scale vertex clip coords so the region maps to
-        [-1, 1]² and rasterize at (H/tiles, W/tiles). Concatenate.
-
-        Assumes ``tiles`` divides H and W evenly. Preserves the row-to-
-        clip-y convention of the underlying rasterizer (verified by
-        comparing tiled output to single-dispatch output at 2048²).
+        ``tri`` defaults to the position topology; texture-space passes
+        hand in ``uv_idx`` like the reference ``raster_rasterize`` calls.
         """
-        H, W = int(resolution[0]), int(resolution[1])
-        if H % tiles != 0 or W % tiles != 0:
-            return self._rasterize(pos_clip, resolution)
-        tH, tW = H // tiles, W // tiles
-
-        verts = pos_clip[0] if pos_clip.ndim == 3 else pos_clip
-        vx, vy, vz, vw = verts[:, 0], verts[:, 1], verts[:, 2], verts[:, 3]
-
-        rows_fi, rows_bary = [], []
-        for i in range(tiles):
-            cols_fi, cols_bary = [], []
-            # Tile i covers rows [i*tH, (i+1)*tH). Row 0 = first tile output.
-            # Matches the full-raster convention (tiled(0,0) == full[0:tH, 0:tW]).
-            y_lo = -1.0 + 2.0 * i / tiles
-            y_hi = -1.0 + 2.0 * (i + 1) / tiles
-            mid_y = 0.5 * (y_lo + y_hi)
-            span_y = 0.5 * (y_hi - y_lo)
-            for j in range(tiles):
-                x_lo = -1.0 + 2.0 * j / tiles
-                x_hi = -1.0 + 2.0 * (j + 1) / tiles
-                mid_x = 0.5 * (x_lo + x_hi)
-                span_x = 0.5 * (x_hi - x_lo)
-                # Homogeneous-safe clip transform: NDC' = (NDC - mid)/span
-                # ⇒ clip' = (clip - w*mid)/span (w unchanged).
-                new_verts = mx.stack([
-                    (vx - vw * mid_x) / span_x,
-                    (vy - vw * mid_y) / span_y,
-                    vz,
-                    vw,
-                ], axis=-1)
-                fi, bary = self.raster.rasterize(
-                    new_verts, self.pos_idx, (tH, tW),
-                )
-                mx.synchronize()
-                cols_fi.append(fi)
-                cols_bary.append(bary)
-            rows_fi.append(mx.concatenate(cols_fi, axis=1))
-            rows_bary.append(mx.concatenate(cols_bary, axis=1))
-        findices = mx.concatenate(rows_fi, axis=0)
-        bary = mx.concatenate(rows_bary, axis=0)
+        if tri is None:
+            tri = self.pos_idx
+        findices, bary = self.raster.rasterize(pos_clip, tri, resolution)
+        # Pack [bary(3) | findices(1)] -> (1, H, W, 4)
         rast_out = mx.concatenate(
             [bary, mx.expand_dims(findices.astype(mx.float32), axis=-1)],
             axis=-1,
@@ -643,19 +589,8 @@ class MeshRenderMLX:
         ], axis=1) * 2.0 - 1.0
         vtx_uv_clip = mx.expand_dims(vtx_uv_clip, 0)  # (1, V, 4)
 
-        # Rasterize in UV space. At ≥4096² the single-dispatch raster
-        # exceeds Metal's command-buffer budget, so tile it.
-        th, tw = self.texture_size
-        max_dim = max(th, tw)
-        tiles = 1
-        if max_dim >= 4096:
-            tiles = 4
-        elif max_dim >= 3072:
-            tiles = 2
-        if tiles > 1:
-            rast_out = self._rasterize_tiled(vtx_uv_clip, self.texture_size, tiles=tiles)
-        else:
-            rast_out = self._rasterize(vtx_uv_clip, self.texture_size)
+        # Rasterize in UV space
+        rast_out = self._rasterize(vtx_uv_clip, self.texture_size, self.uv_idx)
         fi = rast_out[0, ..., -1].astype(mx.int32)
         bary = rast_out[0, ..., :-1]
 
@@ -706,9 +641,6 @@ class MeshRenderMLX:
         self.tex_grid = grid_visible        # (K, 2) int
         self.texture_indices = texture_indices.reshape(th, tw)  # (H, W)
 
-        # Per-texel face id (1-indexed, 0 = empty), for per-face bake merging
-        self.tex_face_id = np.array(tri_ids).astype(np.int32)  # (H, W)
-
     def uv_feature_map(self, vert_feat):
         """Map per-vertex features to UV texture space.
 
@@ -725,7 +657,7 @@ class MeshRenderMLX:
         ], axis=1)
         vtx_uv_clip = mx.expand_dims(vtx_uv_clip, 0)
 
-        rast_out = self._rasterize(vtx_uv_clip, self.texture_size)
+        rast_out = self._rasterize(vtx_uv_clip, self.texture_size, self.uv_idx)
         fi = rast_out[0, ..., -1].astype(mx.int32)
         bary = rast_out[0, ..., :-1]
 
@@ -952,22 +884,15 @@ class MeshRenderMLX:
             boundary_map.reshape(th, tw, 1),
         )
 
-    def fast_bake_texture(self, textures, cos_maps, mode="weighted"):
+    def fast_bake_texture(self, textures, cos_maps):
         """Merge multiple view textures into a single UV atlas.
 
-        Three modes (PT parity is default):
-          - ``"weighted"`` (default, PyTorch parity): cosine-weighted
-            average of all views. Smooth across face boundaries; matches
-            MeshRender.fast_bake_texture exactly.
-          - ``"face_wta"``: pick one view per UV face. Sharper but creates
-            visible discontinuities at mesh-face seams where adjacent
-            faces pick different winning views.
-          - ``"wta"``: per-texel argmax. Fastest, stripiest.
+        Cosine-weighted average of the views, skipping a view when more
+        than 99% of what it covers is already painted.
 
         Args:
             textures: list of (H, W, C) numpy arrays.
             cos_maps: list of (H, W, 1) numpy arrays (already weighted).
-            mode: "wta" or "weighted".
 
         Returns:
             texture_merge: (H, W, C) numpy array.
@@ -976,50 +901,6 @@ class MeshRenderMLX:
         if not textures:
             raise ValueError("fast_bake_texture: no textures provided")
 
-        if mode == "face_wta":
-            # Per-face WTA: aggregate cos per (face, view), pick best view per
-            # face, then bake all of that face's texels from that view.
-            if getattr(self, "tex_face_id", None) is None:
-                # Fall back to per-texel WTA if face ids aren't available
-                mode = "wta"
-            else:
-                stack_t = np.stack(textures, axis=0)              # (V, H, W, C)
-                stack_c = np.stack([c[..., 0] for c in cos_maps], axis=0)  # (V, H, W)
-                face_ids = self.tex_face_id                        # (H, W) 1-indexed
-                V = stack_c.shape[0]
-                n_faces = int(face_ids.max())
-                # Sum cos per (view, face)
-                flat_face = face_ids.reshape(-1)
-                valid = flat_face > 0
-                face_idx = (flat_face[valid] - 1).astype(np.int64)
-                stack_c_flat = stack_c.reshape(V, -1)[:, valid]    # (V, K)
-                cos_per_face = np.zeros((V, n_faces), dtype=np.float32)
-                for v in range(V):
-                    np.add.at(cos_per_face[v], face_idx, stack_c_flat[v])
-                best_view_per_face = cos_per_face.argmax(axis=0)   # (n_faces,)
-                # Per-texel best view from face lookup
-                best_per_texel = np.zeros_like(face_ids, dtype=np.int64)
-                best_per_texel[face_ids > 0] = best_view_per_face[face_ids[face_ids > 0] - 1]
-                # Painted = any view contributed at this texel
-                best_c = stack_c.max(axis=0)
-                H, W = face_ids.shape
-                ii, jj = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
-                merged = stack_t[best_per_texel, ii, jj]
-                merged[best_c == 0] = 0
-                return merged, (best_c > 0)[..., None]
-
-        if mode == "wta":
-            stack_t = np.stack(textures, axis=0)
-            stack_c = np.stack([c[..., 0] for c in cos_maps], axis=0)
-            best = stack_c.argmax(axis=0)
-            best_c = stack_c.max(axis=0)
-            H, W = best.shape
-            ii, jj = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
-            merged = stack_t[best, ii, jj]
-            merged[best_c == 0] = 0
-            return merged, (best_c > 0)[..., None]
-
-        # PyTorch-parity weighted average path
         channel = textures[0].shape[-1]
         th, tw = self.texture_size
         texture_merge = np.zeros((th, tw, channel), dtype=np.float32)

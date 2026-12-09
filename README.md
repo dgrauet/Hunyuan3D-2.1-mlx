@@ -77,11 +77,11 @@ pipe(
 
 Output: `textured.glb` with 4096² PBR albedo + metallic-roughness textures baked onto the mesh UVs (~9 min for 6 views at 512px on an M2 Pro).
 
-Defaults match the PyTorch reference config exactly, including `texture_size=4096`: the UV-space rasterizer processes the atlas in tiles so each Metal dispatch stays within the GPU command-buffer budget on laptop GPUs (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`). Every knob — `max_num_view`, `render_size`, `num_inference_steps`, `guidance_scale`, `texture_size`, bake mode, inpaint method — is PT-identical.
+Defaults match the PyTorch reference config exactly, including `texture_size=4096`. Every knob — `max_num_view`, `render_size`, `num_inference_steps`, `guidance_scale`, `texture_size`, bake mode, inpaint method — is PT-identical.
 
 ### End-to-end (image → textured GLB)
 
-`tests/test_stage1_to_stage2.py` chains both stages on a single reference image. Stage 1's dense marching-cubes mesh is automatically remeshed to ~40k faces before Stage 2's bake (the Metal rasterizer can't handle Stage 1's raw ~500k faces at full texture resolution).
+`tests/test_stage1_to_stage2.py` chains both stages on a single reference image. Stage 1's dense marching-cubes mesh is remeshed to ~40k faces before Stage 2's bake, as in the reference (`use_remesh=True`).
 
 ### Memory Requirements
 

@@ -294,6 +294,62 @@ class TestExtractTextiles:
         assert renderer.tex_grid.shape == (k, 2)
         assert renderer.texture_indices.shape == (16, 16)
 
+    @pytest.mark.parametrize("texture_size", [(16, 16), (8, 4096)])
+    def test_texels_sample_the_reference_grid(self, texture_size):
+        # The reference rasterizer maps texel (row, col) to
+        # uv = (col / (W - 1), row / (H - 1)), at every atlas size.
+        th, tw = texture_size
+        renderer = MeshRenderMLX(default_resolution=32, texture_size=texture_size)
+        # One quad over the whole atlas whose position encodes its own uv:
+        # set_mesh maps (x, y, z) to (-x, z, -y) and v to 1 - v.
+        uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+        verts = np.concatenate([uv, np.zeros((4, 1), dtype=np.float32)], axis=1)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces, auto_center=False)
+
+        rows, cols = renderer.tex_grid[:, 0], renderer.tex_grid[:, 1]
+        u = -renderer.tex_position[:, 0]
+        v = 1.0 + renderer.tex_position[:, 2]
+        # The fill rule leaves out the row and column on the far edges.
+        assert len(rows) == (th - 1) * (tw - 1)
+        assert np.abs(u * (tw - 1) - cols).max() < 0.1
+        assert np.abs(v * (th - 1) - rows).max() < 0.1
+
+    def test_rasterizes_with_the_uv_topology(self):
+        # Two triangles sharing an edge in 3D but split into two UV islands:
+        # the atlas must be rasterized with uv_idx, not pos_idx.
+        size = 64
+        renderer = MeshRenderMLX(default_resolution=32, texture_size=size)
+        verts = np.array(
+            [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32
+        )
+        pos_idx = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        uv = np.array(
+            [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4],
+             [0.6, 0.6], [1.0, 1.0], [0.6, 1.0]],
+            dtype=np.float32,
+        )
+        uv_idx = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        renderer.set_mesh(verts, pos_idx, vtx_uv=uv, uv_idx=uv_idx, auto_center=False)
+
+        def texel(corners):
+            u, v = uv[corners].mean(axis=0)
+            return round((1.0 - v) * (size - 1)), round(u * (size - 1))
+
+        vtx_pos = np.array(renderer.vtx_pos)
+        for face in range(2):
+            row, col = texel(uv_idx[face])
+            k = renderer.texture_indices[row, col]
+            assert k >= 0
+            np.testing.assert_allclose(
+                renderer.tex_position[k, :3],
+                vtx_pos[pos_idx[face]].mean(axis=0),
+                atol=0.02,
+            )
+        # Covered texels: the two islands and nothing else (8% of the atlas each).
+        covered = (renderer.texture_indices >= 0).mean()
+        assert 0.14 < covered < 0.18
+
 
 class TestUvFeatureMap:
     def test_shape(self):
@@ -478,6 +534,12 @@ class TestBakeTexture:
 
 
 class TestFastBakeTexture:
+    def test_signature_matches_the_reference(self):
+        import inspect
+
+        params = inspect.signature(MeshRenderMLX.fast_bake_texture).parameters
+        assert list(params) == ["self", "textures", "cos_maps"]
+
     def test_weighted_merge(self):
         renderer = MeshRenderMLX(texture_size=4)
         # Two views covering different halves: no 99% overlap skip

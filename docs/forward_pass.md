@@ -230,8 +230,10 @@ view, eliminated UV seam cracks, and matched PT quality.
 
 **Rule**: the first working version must match the reference config
 exactly. Only deviate when there is a target-framework constraint
-documented in code (e.g. the UV-space rasterizer processes the atlas in
-tiles so PT's `texture_size=4096` fits the Metal command-buffer budget).
+documented in code, and drop the deviation once the constraint is gone:
+the UV atlas used to be rasterized in 4 × 4 tiles to fit the Metal
+command-buffer budget, which shifted its texel grid by up to 0.75 texel,
+and stayed that way after the rasterizer could do 4096² in one pass.
 Every other config-level "knob" is almost certainly a port bug waiting
 to be found.
 

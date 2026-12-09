@@ -18,6 +18,8 @@ This is a faithful port of basicsr.archs.rrdbnet_arch.RRDBNet from PyTorch to ML
 The architecture consists of Residual-in-Residual Dense Blocks (RRDB) used in ESRGAN.
 """
 
+import os
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -188,14 +190,35 @@ class RRDBNetMLX(nn.Module):
         return x
 
 
+def _resolve_ckpt_path(config) -> str:
+    """MLX: locate the converted RealESRGAN weights.
+
+    The reference reads a local ``.pth`` at ``config.realesrgan_ckpt_path``.
+    The converted file ships with the paint weights, so a name that is not
+    an existing path is looked up in ``HUNYUAN3D_MLX_WEIGHTS_DIR``, then in
+    ``config.multiview_pretrained_path`` (a local directory or a HuggingFace
+    repository).
+    """
+    ckpt_path = config.realesrgan_ckpt_path
+    if os.path.exists(ckpt_path):
+        return ckpt_path
+    source = os.environ.get("HUNYUAN3D_MLX_WEIGHTS_DIR") or config.multiview_pretrained_path
+    if os.path.isdir(source):
+        return os.path.join(source, ckpt_path)
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(repo_id=source, filename=ckpt_path)
+
+
 class imageSuperNetMLX:
     """MLX wrapper for RealESRGAN super-resolution, matching imageSuperNet interface.
 
     Args:
-        weights_path: Path to converted MLX weights (.safetensors or .npz).
+        config: Pipeline config; ``realesrgan_ckpt_path`` names the converted
+            MLX weights (.safetensors or .npz).
     """
 
-    def __init__(self, weights_path: str):
+    def __init__(self, config) -> None:
         self.model = RRDBNetMLX(
             num_in_ch=3,
             num_out_ch=3,
@@ -204,6 +227,7 @@ class imageSuperNetMLX:
             num_grow_ch=32,
             scale=4,
         )
+        weights_path = _resolve_ckpt_path(config)
         if weights_path.endswith(".npz"):
             weights = dict(mx.load(weights_path))
         elif weights_path.endswith(".safetensors"):

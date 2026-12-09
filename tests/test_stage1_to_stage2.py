@@ -9,7 +9,7 @@ Usage:
 Output:
     out_dir/shape.glb     — Stage 1 output (untextured mesh)
     out_dir/textured.glb  — Stage 2 output (PBR textured mesh)
-    out_dir/textured.obj  — OBJ form + material_0.png + material.mtl
+    out_dir/textured.obj  — OBJ form, with textured.mtl and the textured*.jpg maps
 """
 
 import os
@@ -70,7 +70,7 @@ def main() -> None:
         Hunyuan3DPaintPipelineMLX,
     )
 
-    # PT reference defaults (texture_size=4096 included).
+    # Reference defaults: 4096 px atlas, written at 2048 px.
     cfg = Hunyuan3DPaintConfigMLX(max_num_view=6, resolution=512)
 
     t0 = time.time()
@@ -78,11 +78,8 @@ def main() -> None:
     print(f"  pipeline ready in {time.time() - t0:.1f}s")
 
     t0 = time.time()
-    # Stage 1 produces a dense mesh (~500k faces). Without remeshing,
-    # the Metal rasterizer blows past the command-buffer budget at
-    # texture_size=2048 (Impacting Interactivity). pymeshlab's
-    # quadric-decimation remesh brings it down to ~40-60k faces —
-    # still high-quality, fits in budget.
+    # Stage 1 produces a dense mesh (~500k faces); as in the reference
+    # (use_remesh=True), pymeshlab brings it down to 40k faces first.
     paint_pipe(
         mesh_path=shape_glb,
         image_path=image_path,

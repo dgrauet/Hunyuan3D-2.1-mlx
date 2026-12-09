@@ -47,7 +47,7 @@ Override the default HF lookup by setting `HUNYUAN3D_MLX_WEIGHTS_DIR=/path/to/lo
 
 ```bash
 pip install mlx mlx-arsenal safetensors Pillow trimesh scikit-image PyMCubes scipy
-pip install huggingface_hub xatlas opencv-python  # for Stage 2
+pip install huggingface_hub xatlas opencv-python pymeshlab omegaconf  # for Stage 2
 ```
 
 ### Stage 1 — Shape Generation (image → mesh)
@@ -75,9 +75,9 @@ pipe(
 )
 ```
 
-Output: `textured.glb` with 4096² PBR albedo + metallic-roughness textures baked onto the mesh UVs (~9 min for 6 views at 512px on an M2 Pro).
+Output: `textured.glb`, smooth-shaded, with 2048² PBR albedo + metallic-roughness textures baked onto the mesh UVs (~9 min for 6 views at 512px on an M2 Pro), next to `textured.obj`, its `.mtl` and the `.jpg` maps the reference writes. As in the reference, the atlas is baked at 4096² and written at half size, and the mesh is always re-unwrapped with xatlas, whether or not it comes with UVs.
 
-Defaults match the PyTorch reference config exactly, including `texture_size=4096`. Every knob — `max_num_view`, `render_size`, `num_inference_steps`, `guidance_scale`, `texture_size`, bake mode, inpaint method — is PT-identical.
+The pipeline is a statement-by-statement port of `textureGenPipeline.py` and its defaults are the reference's: `render_size`, `texture_size=4096`, bake mode, inpaint method, and the 15 steps, guidance scale 3.0 and seed 0 the reference fixes in its multiview wrapper.
 
 ### End-to-end (image → textured GLB)
 
@@ -101,7 +101,7 @@ Stage 2 (paint) adds a few GB peak for the UNet + VAE + DINOv2, all running in f
   - **Cosine-weighted bake blend** (PT-parity `fast_bake_texture`) smooths across face seams
   - **Mesh-aware UV inpainting** as in the reference: `meshVerticeInpaint` (Python port of `mesh_inpaint_processor.cpp`, vertex-color propagation along mesh edges) followed by `cv2.INPAINT_NS`
   - **RealESRGAN x4 super-resolution** in MLX (512² → 2048² per view before bake)
-  - **GLB export**: PBRMaterial with sRGB `baseColorTexture`, `metallicRoughnessTexture` (glTF channel order), `doubleSided=true`
+  - **GLB export**: the reference's OBJ/MTL/JPEG files, converted with trimesh instead of Blender: smooth vertex normals, `baseColorTexture`, `metallicRoughnessTexture` (glTF channel order), `doubleSided=true`
   - All pipeline defaults now match the PyTorch reference exactly (see porting principle in `docs/forward_pass.md`)
 
 ### Texture quality notes

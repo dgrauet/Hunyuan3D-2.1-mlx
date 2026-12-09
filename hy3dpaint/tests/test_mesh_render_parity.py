@@ -490,8 +490,80 @@ class TestHelpers:
         new.set_texture(rng.random((128, 128, 3)).astype(np.float32), force_set=True)
         new.set_texture_mr(rng.random((128, 128, 3)).astype(np.float32))
         new.save_mesh(str(tmp_path / "mesh.obj"), downsample=True)
-        material = new._last_exported_mesh.visual.material
-        assert material.baseColorTexture.size == (64, 64)
-        assert material.metallicRoughnessTexture.size == (64, 64)
+        for name in ("mesh.jpg", "mesh_metallic.jpg", "mesh_roughness.jpg"):
+            assert Image.open(tmp_path / name).size == (64, 64), name
         new.save_mesh(str(tmp_path / "mesh.obj"))
-        assert new._last_exported_mesh.visual.material.baseColorTexture.size == (128, 128)
+        assert Image.open(tmp_path / "mesh.jpg").size == (128, 128)
+
+
+class TestViewProcessor:
+    """ViewProcessorMLX on MeshRenderMLX against ViewProcessor on MeshRender."""
+
+    class Config:
+        bake_exp = 4
+
+    def _processors(self, reference, **kwargs):
+        from utils.pipeline_utils import ViewProcessor
+        from utils.pipeline_utils_mlx import ViewProcessorMLX
+
+        ref, new = _pair(reference, **kwargs)
+        return ViewProcessor(self.Config, ref), ViewProcessorMLX(self.Config, new)
+
+    def test_render_multiview(self, reference):
+        ref, new = self._processors(reference)
+        elevs, azims = zip(*VIEWS)
+        for a, b in zip(ref.render_normal_multiview(elevs, azims), new.render_normal_multiview(elevs, azims)):
+            _assert_close(a, b, atol=1, bad_frac=EDGE)
+        for a, b in zip(ref.render_position_multiview(elevs, azims), new.render_position_multiview(elevs, azims)):
+            _assert_close(a, b, atol=1, bad_frac=EDGE)
+
+    @pytest.mark.parametrize("max_views", [6, 8, 12])
+    def test_bake_view_selection(self, reference, max_views):
+        ref, new = self._processors(reference)
+        # The pipeline's candidates: six fixed views, then two rings at +-20 degrees.
+        azims, elevs, weights = [0, 90, 180, 270, 0, 180], [0, 0, 0, 0, 90, -90], [1, 0.1, 0.5, 0.1, 0.05, 0.05]
+        for azim in range(0, 360, 30):
+            azims += [azim, azim]
+            elevs += [20, -20]
+            weights += [0.01, 0.01]
+        a = ref.bake_view_selection(elevs, azims, weights, max_views)
+        b = new.bake_view_selection(elevs, azims, weights, max_views)
+        assert b == a
+        assert len(b[0]) >= 6
+        assert new.render.default_resolution == ref.render.default_resolution == (96, 96)
+
+    def test_bake_from_multiview_and_inpaint(self, reference, monkeypatch):
+        from DifferentiableRenderer.mesh_inpaint_py import meshVerticeInpaint
+
+        # The reference's compiled inpaint extension is not built here; its
+        # Python port (tested on its own) stands in for it.
+        monkeypatch.setattr(reference, "meshVerticeInpaint", meshVerticeInpaint, raising=False)
+        ref, new = self._processors(reference)
+        elevs, azims = zip(*VIEWS)
+        weights = [1, 0.1, 0.5, 0.05]
+        views = [Image.fromarray((_view_image(96, seed=i) * 255).astype(np.uint8)) for i in range(len(VIEWS))]
+        texture_ref, mask_ref = ref.bake_from_multiview(views, elevs, azims, weights)
+        texture_new, mask_new = new.bake_from_multiview(views, elevs, azims, weights)
+        _assert_close(texture_ref, texture_new, atol=2e-5, bad_frac=EDGE)
+        assert mask_new.dtype == np.bool_ and mask_new.shape == (128, 128, 1)
+        np.testing.assert_array_equal(mask_new, _np(mask_ref))
+        assert 0 < mask_new.mean() < 1
+
+        # The pipeline's next statements: mask to uint8, then inpaint.
+        mask_np = (mask_new.squeeze(-1) * 255).astype(np.uint8)
+        np.testing.assert_array_equal(mask_np, (mask_ref.squeeze(-1).cpu().numpy() * 255).astype(np.uint8))
+        # Same input on both sides, so the comparison is exact.
+        inpainted_ref = ref.texture_inpaint(torch.from_numpy(texture_new.copy()), mask_np)
+        inpainted_new = new.texture_inpaint(texture_new.copy(), mask_np)
+        assert inpainted_new.dtype == np.float32
+        np.testing.assert_array_equal(inpainted_new, inpainted_ref.numpy())
+
+    def test_texture_inpaint_with_a_default_value(self, reference):
+        ref, new = self._processors(reference)
+        rng = np.random.default_rng(0)
+        texture = rng.random((128, 128, 3)).astype(np.float32)
+        mask = (rng.random((128, 128)) > 0.5).astype(np.uint8) * 255
+        a = ref.texture_inpaint(torch.from_numpy(texture.copy()), mask, defualt=[0.5, 0.25, 1.0])
+        b = new.texture_inpaint(texture.copy(), mask, defualt=[0.5, 0.25, 1.0])
+        np.testing.assert_array_equal(b, a.numpy())
+        assert (b[mask == 0] == np.float32([0.5, 0.25, 1.0])).all()

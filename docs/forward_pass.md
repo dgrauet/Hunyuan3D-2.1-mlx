@@ -84,7 +84,8 @@ unified memory.
 │       │       position_voxel_indices=...)                  │        │
 │       └───────────────────────────────────────────────────┘        │
 │                                                                   │
-│       view_scale = cam_mapping(azim) per view ∈ [1, 2, ..., 5]    │
+│       view_scale = cam_mapping(azim); the reference pipeline       │
+│       passes no azimuths, so it is 1 for every view               │
 │       guided = pred_uncond                                         │
 │                + g · vs · (pred_ref  - pred_uncond)               │
 │                + g · vs · (pred_full - pred_ref)                  │
@@ -115,10 +116,10 @@ unified memory.
                               │
                               ▼
                 ┌────────────────────────────────────────┐
-                │  fast_bake_texture (mode="weighted")    │
+                │  fast_bake_texture                      │
                 │  cosine-weighted blend across all views │
                 │  (matches PT MeshRender.fast_bake_texture)│
-                │  → atlas (2048, 2048, 3) + trust mask   │
+                │  → atlas (4096, 4096, 3) + trust mask   │
                 └─────────────┬──────────────────────────┘
                               │
                               ▼
@@ -136,11 +137,12 @@ unified memory.
                               │
                               ▼
                 ┌────────────────────────────┐
-                │  set_texture(atlas)         │
-                │  set_texture_mr(atlas_mr)   │
-                │  save_mesh(.obj, downsample=False) │
-                │  + trimesh export → .glb     │
-                └────────────────────────────┘
+                │  set_texture(atlas, force_set=True)     │
+                │  set_texture_mr(atlas_mr)               │
+                │  save_mesh(.obj, downsample=True)       │
+                │    → OBJ + MTL + 2048² JPEG maps        │
+                │  convert_obj_to_glb → .glb (trimesh)    │
+                └────────────────────────────────────────┘
 ```
 
 ## UNet (per CFG pass) — internal data flow
@@ -267,9 +269,6 @@ to be found.
   - Tensors of the bake path (`extract_textiles` buffers, `back_project`,
     merging, stored textures) are numpy arrays, not `mx.array`: boolean
     masks and scatter writes of data-dependent size have no MLX form.
-  - `save_mesh` exports through trimesh with a glTF `PBRMaterial`
-    (`mesh_utils_mlx.py`) instead of the hand-written OBJ/MTL and the
-    Blender GLB conversion, which need `bpy`.
   - `back_project` returns `boundary_map` as (H, W, 1) with
     `back_sample` too; the reference leaves it flat in that branch only.
   - `color_rgb_to_srgb` accepts a PIL image; the reference's PIL branch
@@ -280,6 +279,39 @@ to be found.
     `fast_bake_texture` does not evaluate 0 / 0 for a view that covers
     nothing; the results are the same.
   - `device` and `to()` are kept for the signature and do nothing.
+
+- **Pipeline (`textureGenPipeline_mlx.py`, `utils/pipeline_utils_mlx.py`,
+  `utils/multiview_utils_mlx.py`, `utils/image_super_utils_mlx.py`,
+  `DifferentiableRenderer/mesh_utils_mlx.py`)**: statement-by-statement
+  ports of the reference files, compared with them by
+  `test_paint_pipeline_mirrors_reference.py`. What differs is marked
+  `MLX:` in the code:
+  - **GLB conversion.** The reference imports the OBJ in Blender and
+    exports the scene; `convert_obj_to_glb` builds the same content with
+    trimesh: the OBJ's vertices and UVs, smooth vertex normals, a
+    double-sided metallic-roughness material from the maps the MTL names.
+    The textures are stored as PNG, lossless copies of the JPEG files
+    (trimesh would re-compress a JPEG at quality 75). `AUTO_SMOOTH` needs
+    Blender's split normals and returns False. The OBJ, the MTL and the
+    JPEG maps themselves are written by the reference code, byte for byte.
+  - **Weights.** `multiview_pretrained_path` names the converted weights
+    (one repository or directory for the UNet, the VAE, DINOv2 and
+    RealESRGAN) and `realesrgan_ckpt_path` a file in it. The MLX model
+    carries the scheduler and DINOv2 that the reference wrapper sets up
+    itself, and computes the DINO features inside
+    `generate_multiview_pbr`.
+  - `multiview_cfg_path` is absolute, so the pipeline does not depend on
+    the working directory.
+  - `mlx_cache_limit_gb` and `_apply_mlx_cache_limit` (the reference
+    empties the CUDA cache at that point).
+  - `__call__` accepts a list of images; the reference leaves
+    `image_prompt` unbound for a list and fails.
+  - Reproduced as they are upstream: only the first two views are resized
+    to `render_size` before the bake (`range(len(enhance_images))` counts
+    the two maps, not the views; no effect at `resolution=512`, where the
+    super-resolved views are already 2048 px); the keyword of
+    `texture_inpaint` is spelled `defualt`; `Hunyuan3DPaintPipelineMLX()`
+    without a config fails, as `Hunyuan3DPaintPipeline()` does.
 
 ## Critical invariants (learned the hard way)
 
@@ -342,13 +374,16 @@ Other PT-parity traps to watch for when porting:
 | UNet output | noise_pred | (12, 64, 64, 4) | per-view, per-material |
 | Decoded | albedo[i] | (512, 512, 3) | uint8 RGB |
 | Super-res | albedo[i] | (2048, 2048, 3) | RealESRGAN x4 |
-| Bake atlas | albedo atlas | (2048, 2048, 3) | float [0,1] |
+| Bake atlas | albedo atlas | (4096, 4096, 3) | float [0,1] |
+| Saved maps | textured*.jpg | (2048, 2048) | atlas halved by `save_mesh(downsample=True)` |
 
 ## Key references in the codebase
 
 | Component | File |
 |-----------|------|
 | Pipeline orchestration | `hy3dpaint/textureGenPipeline_mlx.py` |
+| View selection, bake and inpaint steps | `hy3dpaint/utils/pipeline_utils_mlx.py` |
+| Multiview diffusion wrapper (sizes, steps, guidance, seed) | `hy3dpaint/utils/multiview_utils_mlx.py` |
 | Inference loop, CFG, voxel calc | `hy3dpaint/hunyuanpaintpbr_mlx/inference.py` |
 | Model loading + ref-feature extraction | `hy3dpaint/hunyuanpaintpbr_mlx/load_model.py` |
 | UNet construction | `hy3dpaint/hunyuanpaintpbr_mlx/unet/unet_mlx.py` |
@@ -359,6 +394,6 @@ Other PT-parity traps to watch for when porting:
 | DINOv2 + ImageProjModel | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
 | UniPC scheduler (v_prediction) | `hy3dpaint/hunyuanpaintpbr_mlx/scheduler_mlx.py` |
 | Metal rasterizer + bake | `hy3dpaint/DifferentiableRenderer/mesh_render_mlx.py` |
-| Mesh load + trimesh PBR export | `hy3dpaint/DifferentiableRenderer/mesh_utils_mlx.py` |
+| Mesh load, OBJ/MTL writer, GLB conversion | `hy3dpaint/DifferentiableRenderer/mesh_utils_mlx.py` |
 | Mesh-aware UV inpaint | `hy3dpaint/DifferentiableRenderer/mesh_inpaint_py.py` |
 | RealESRGAN super-res | `hy3dpaint/utils/image_super_utils_mlx.py` |

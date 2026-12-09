@@ -267,3 +267,76 @@ two bakes accounting for the gain. The rendered views differ from the
 previous run by 1.4/255 on average over the foreground, 0.7% of its pixels
 by more than 20/255: the corrected normal maps change the diffusion input,
 so every view is regenerated slightly differently.
+
+## Pipeline: the MLX files mirror `textureGenPipeline.py` (fixed)
+
+After the renderer, the files around it were ported the same way, statement
+by statement: `textureGenPipeline_mlx.py`, `utils/pipeline_utils_mlx.py`,
+a new `utils/multiview_utils_mlx.py` (the reference's
+`multiviewDiffusionNet` wrapper, which the MLX pipeline had folded into a
+private method) and `DifferentiableRenderer/mesh_utils_mlx.py`.
+`test_paint_pipeline_mirrors_reference.py` parses each pair and compares
+the statements; `ViewProcessorMLX` differs from `ViewProcessor` by four
+lines.
+
+Behavior that changed:
+
+- **Guidance scale per view (bug).** The reference pipeline scales the
+  guidance by `cam_mapping(azim)` only when the caller passes
+  `camera_azims`, and `multiviewDiffusionNet` never does: the scale is 1
+  for every view. The MLX pipeline passed the selected azimuths, so the
+  views at 90°, 180° and 270° and the bottom view ran at guidance 6.0
+  instead of 3.0. That is what burnt the back of the model: on `case_2`
+  the back view's contrast (standard deviation of the rendered colors)
+  falls from 71 to 48 with the same seed, and the dark blotches in the
+  hair are gone. The front view, already at scale 1, changes through the
+  multiview attention only (63 to 55).
+- **Seed.** 0, as `seed_everything(0)` and the generator in the reference
+  wrapper; it was 42. The two frameworks draw different noise from the same
+  seed, so this only removes an arbitrary difference. The steps (15) and the
+  guidance scale (3.0) are fixed in the wrapper as in the reference instead
+  of being config fields.
+- **Texture size on disk.** `save_mesh(downsample=True)` as in the
+  reference: the 4096² atlas is written at 2048². `downsample=False` had
+  been chosen to avoid color bleeding at UV island edges, which the
+  reference inpainting (see above) no longer leaves room for. Rendering the
+  mesh the way a glTF viewer samples it (bilinear, 1536² views), the halved
+  atlas differs from the full one by 0.6/255 on average, and the exported
+  JPEG by 1.8/255, with 0.13% of the pixels (4,230) off by more than
+  20/255: 66 of them in flat areas, the rest on sharp detail.
+- **Files.** The reference OBJ writer is used as is: `textured.obj`,
+  `textured.mtl` and JPEG maps (`textured.jpg`, `textured_metallic.jpg`,
+  `textured_roughness.jpg`), byte-identical to what the reference functions
+  write (`test_mesh_utils_mlx.py`). The export used to go through trimesh
+  (`material.mtl`, one PNG). The JPEG is within 1.3/255 of the halved atlas
+  on average (41.5 dB).
+- **GLB.** Built from those files, as Blender does in the reference,
+  instead of from the in-memory textures. It now carries smooth vertex
+  normals (`shade_type="SMOOTH"`); the previous GLB had none, which viewers
+  render flat-shaded. 9.7 MB instead of 20.4 MB.
+- **UV unwrapping.** Every mesh goes through xatlas, as in the reference;
+  a mesh that came with UVs used to keep them.
+- **Order of loading**: super-resolution, then the multiview model.
+- **Removed** (not in the reference): the `use_mlx_diffusion`,
+  `use_mlx_super_res`, `mlx_num_inference_steps`, `mlx_guidance_scale`,
+  `mlx_seed`, `mlx_weights_source` and `mlx_super_res_filename` config
+  fields (the last two are now `multiview_pretrained_path` and
+  `realesrgan_ckpt_path`), the PyTorch-on-CUDA branch of the pipeline, the
+  default config of `Hunyuan3DPaintPipelineMLX()` (it asked for
+  `resolution=1024`), and the import fallbacks for pymeshlab and xatlas.
+- `imageSuperNetMLX` takes the config, like `imageSuperNet`.
+
+What stayed the same was checked by running the pipeline before and after
+on the same views with stand-in models: the conditioning maps, the mesh
+after unwrapping and both 4096² atlases are identical.
+
+End to end on `case_2` (same mesh), Stage 2 takes 361 s (351 s before). The
+rendered views differ from the previous run by 21/255 on average with the
+old seed (the guidance fix alone) and by 35/255 with seed 0, which is a
+different sample: the fins come out cream, as in the input image, instead
+of green.
+
+Still different from the reference inside `generate_multiview_pbr`, and not
+touched here: DINOv2 runs at 518 px with its tokens pooled to 16 × 16 where
+the reference feeds it a 224 px crop, and the VAE encodes to the posterior
+mean where the reference samples it.

@@ -9,7 +9,7 @@ Exercises every MLX stage end-to-end:
   6. Save OBJ + convert to GLB
 
 Usage:
-    cd /Users/dgrauet/Work/Hunyuan3D-2.1-mlx/hy3dpaint
+    cd hy3dpaint
     python3 tests/test_e2e_mesh.py
 """
 
@@ -42,16 +42,8 @@ def main() -> None:
         Hunyuan3DPaintPipelineMLX,
     )
 
-    # PT reference defaults (demo.py + pipeline.py): max_num_view=6,
-    # resolution=512, render_size=2048, texture_size=4096,
-    # num_inference_steps=15, guidance_scale=3.0. Matched here EXCEPT
-    # texture_size=2048 — the Metal rasterizer times out at 4096 on
-    # laptop GPUs (kIOGPUCommandBufferCallbackErrorImpactingInteractivity)
-    # because we don't tile the bake. 2048 keeps PT parity everywhere
-    # else while staying within the Metal command-buffer budget.
+    # Reference defaults (demo.py): max_num_view=6, resolution=512.
     cfg = Hunyuan3DPaintConfigMLX(max_num_view=6, resolution=512)
-    cfg.texture_size = 2048
-    cfg.use_mlx_diffusion = True
 
     print("[1/2] Building pipeline...")
     t0 = time.time()

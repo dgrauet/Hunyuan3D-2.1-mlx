@@ -6,6 +6,7 @@ import sys
 import mlx.core as mx
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 # Add hy3dpaint to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -171,14 +172,43 @@ class TestWeightLoading:
     """Tests that require converted MLX weights."""
 
     def test_load_weights(self):
-        wrapper = imageSuperNetMLX(WEIGHTS_PATH)
+        wrapper = imageSuperNetMLX(SimpleNamespace(realesrgan_ckpt_path=WEIGHTS_PATH))
         assert wrapper.model is not None
 
     def test_inference_with_weights(self):
         from PIL import Image
 
-        wrapper = imageSuperNetMLX(WEIGHTS_PATH)
+        wrapper = imageSuperNetMLX(SimpleNamespace(realesrgan_ckpt_path=WEIGHTS_PATH))
         # Create a small test image
         img = Image.fromarray(np.random.randint(0, 255, (32, 32, 3), dtype=np.uint8))
         out = wrapper(img)
         assert out.size == (128, 128), f"Expected (128,128), got {out.size}"
+
+
+class TestResolveCkptPath:
+    """Where the wrapper looks for ``config.realesrgan_ckpt_path`` (no weights needed)."""
+
+    def _config(self, ckpt, source="some/repo"):
+        return SimpleNamespace(realesrgan_ckpt_path=ckpt, multiview_pretrained_path=source)
+
+    def test_an_existing_path_is_used_as_given(self, tmp_path, monkeypatch):
+        from utils.image_super_utils_mlx import _resolve_ckpt_path
+
+        monkeypatch.setenv("HUNYUAN3D_MLX_WEIGHTS_DIR", str(tmp_path / "elsewhere"))
+        ckpt = tmp_path / "weights.safetensors"
+        ckpt.write_bytes(b"")
+        assert _resolve_ckpt_path(self._config(str(ckpt))) == str(ckpt)
+
+    def test_a_file_name_is_looked_up_in_the_weights_directory(self, tmp_path, monkeypatch):
+        from utils.image_super_utils_mlx import _resolve_ckpt_path
+
+        monkeypatch.delenv("HUNYUAN3D_MLX_WEIGHTS_DIR", raising=False)
+        config = self._config("realesrgan_x4plus.safetensors", source=str(tmp_path))
+        assert _resolve_ckpt_path(config) == str(tmp_path / "realesrgan_x4plus.safetensors")
+
+    def test_the_environment_variable_overrides_the_source(self, tmp_path, monkeypatch):
+        from utils.image_super_utils_mlx import _resolve_ckpt_path
+
+        monkeypatch.setenv("HUNYUAN3D_MLX_WEIGHTS_DIR", str(tmp_path))
+        config = self._config("realesrgan_x4plus.safetensors")
+        assert _resolve_ckpt_path(config) == str(tmp_path / "realesrgan_x4plus.safetensors")

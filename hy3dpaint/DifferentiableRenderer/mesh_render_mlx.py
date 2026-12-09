@@ -697,9 +697,7 @@ class MeshRenderMLX:
                     texture_normal, (texture_normal.shape[1] // 2, texture_normal.shape[0] // 2)
                 )
 
-        # MLX: keep the exported trimesh, which carries the PBR material, so
-        # the pipeline can write the GLB from it (see mesh_utils_mlx.save_mesh).
-        self._last_exported_mesh = save_mesh(
+        save_mesh(
             mesh_path,
             vtx_pos,
             pos_idx,

@@ -135,3 +135,29 @@ closer of the two on every view, though it overshoots: its back view is
 darker than either 50-step result. The metallic-roughness views follow the
 same order with a smaller gap (17.7 and 18.2 for UniPC against 19.4 and
 20.2).
+
+## UV inpainting: the reference recipe (fixed)
+
+The reference `uv_inpaint` does two things: `meshVerticeInpaint` (C++,
+`mesh_inpaint_processor.cpp`) propagates colors along the mesh edges and
+stamps one texel per face corner, then `cv2.inpaint(..., 3, cv2.INPAINT_NS)`
+fills every remaining texel.
+
+The MLX `uv_inpaint` had drifted into a different algorithm: vertex seeds
+averaged over UV islands instead of last write wins, whole faces filled with
+barycentric vertex colors plus a 4 px conservative margin, and a nearest
+painted texel (EDT) pass that replaced the Navier-Stokes result on every
+unpainted texel. It also took `self.vtx_pos` directly instead of `get_mesh()`
+and had `method` and `vertex_inpaint` in the opposite order.
+
+`mesh_inpaint_py.py` is now a function-by-function port of the C++ file
+(`smooth`, `forward` and `meshVerticeColor`), and `uv_inpaint` mirrors the
+reference method.
+
+Check against the extension built with `compile_mesh_painter.sh`
+(`test_matches_the_reference_extension`, skipped when it is not built), and
+on a real bake (27k vertices, 40k faces, 4096² atlas, 47% painted): identical
+masks, 9420 stamped texels, stamped colors within 2.2e-6 (the port
+accumulates in double, the C++ in float), and a byte-identical uint8 texture
+after `cv2.inpaint`. The port takes 0.9 s where the C++ takes 0.08 s.
+

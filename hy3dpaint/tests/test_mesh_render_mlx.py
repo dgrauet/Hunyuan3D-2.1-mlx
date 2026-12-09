@@ -306,6 +306,80 @@ class TestUvFeatureMap:
         assert result.shape == (16, 16, 3)
 
 
+def _reorder(mesh):
+    """``get_mesh`` order -> ``meshVerticeInpaint`` argument order."""
+    vtx_pos, pos_idx, vtx_uv, uv_idx = mesh
+    return vtx_pos, vtx_uv, pos_idx, uv_idx
+
+
+class TestUvInpaint:
+    """``uv_inpaint`` is the reference recipe: vertex stamps, then cv2 NS."""
+
+    def setup_method(self):
+        self.renderer = MeshRenderMLX(default_resolution=32, texture_size=32)
+        verts, faces, uv = _make_cube_with_uvs()
+        self.renderer.set_mesh(verts, faces, vtx_uv=uv, uv_idx=faces)
+        rng = np.random.default_rng(0)
+        self.texture = rng.uniform(size=(32, 32, 3)).astype(np.float32)
+        self.mask = (rng.uniform(size=(32, 32)) < 0.4).astype(np.uint8) * 255
+
+    def test_signature_matches_the_reference(self):
+        import inspect
+
+        params = list(inspect.signature(MeshRenderMLX.uv_inpaint).parameters.values())
+        assert [p.name for p in params] == [
+            "self", "texture", "mask", "vertex_inpaint", "method", "return_float",
+        ]
+        assert [p.default for p in params[3:]] == [True, "NS", False]
+
+    def test_is_vertex_inpaint_followed_by_navier_stokes(self):
+        import cv2
+        from DifferentiableRenderer.mesh_inpaint_py import meshVerticeInpaint
+
+        vtx_pos, pos_idx, vtx_uv, uv_idx = self.renderer.get_mesh()
+        stamped, stamped_mask = meshVerticeInpaint(
+            self.texture, self.mask, vtx_pos, vtx_uv, pos_idx, uv_idx
+        )
+        expected = cv2.inpaint(
+            (stamped * 255).astype(np.uint8), 255 - stamped_mask, 3, cv2.INPAINT_NS
+        )
+
+        result = self.renderer.uv_inpaint(self.texture, self.mask)
+
+        assert result.dtype == np.uint8
+        np.testing.assert_array_equal(result, expected)
+
+    def test_painted_texels_off_the_vertices_are_kept(self):
+        from DifferentiableRenderer.mesh_inpaint_py import (
+            MeshData,
+            calculateUVCoordinates,
+        )
+
+        data = MeshData(self.texture, self.mask, *_reorder(self.renderer.get_mesh()))
+        rows, cols = calculateUVCoordinates(np.arange(len(data.vtx_uv)), data)
+        vertex_texel = np.zeros((32, 32), dtype=bool)
+        vertex_texel[rows, cols] = True
+
+        result = self.renderer.uv_inpaint(self.texture, self.mask)
+
+        # cv2.inpaint only writes where the mask is 0, and the vertex pass
+        # only writes vertex texels: every other painted texel is kept.
+        kept = (self.mask > 0) & ~vertex_texel
+        assert kept.sum() > 100
+        np.testing.assert_array_equal(
+            result[kept], (self.texture * 255).astype(np.uint8)[kept]
+        )
+
+    def test_without_vertex_inpaint_is_plain_navier_stokes(self):
+        import cv2
+
+        expected = cv2.inpaint(
+            (self.texture * 255).astype(np.uint8), 255 - self.mask, 3, cv2.INPAINT_NS
+        )
+        result = self.renderer.uv_inpaint(self.texture, self.mask, vertex_inpaint=False)
+        np.testing.assert_array_equal(result, expected)
+
+
 class TestBackProject:
     def setup_method(self):
         self.renderer = MeshRenderMLX(

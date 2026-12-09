@@ -67,10 +67,19 @@ def main() -> None:
 
     # --- Load model ---
     print("[3/4] Loading HunyuanPaintPBR MLX weights...")
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    from hunyuanpaintpbr_mlx.dino_mlx import Dino_v2MLX
     from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
+    from utils.image_super_utils_mlx import resolve_ckpt_path
 
     t0 = time.time()
     model = HunyuanPaintModelMLX.from_pretrained(WEIGHTS_SOURCE)
+    dino_v2 = Dino_v2MLX(
+        resolve_ckpt_path("paint_dino.safetensors", SimpleNamespace(multiview_pretrained_path=WEIGHTS_SOURCE))
+    )
+    dino_v2.set_dtype(mx.float16)
     print(f"      loaded in {time.time() - t0:.1f}s")
 
     # --- Generate ---
@@ -83,7 +92,7 @@ def main() -> None:
         normal_maps=normal_maps,
         position_maps=position_maps,
         reference_image=ref,
-        camera_azims=AZIMS,
+        dino_hidden_states=dino_v2(Image.fromarray(ref).resize((VIEW_SIZE, VIEW_SIZE))),
         num_inference_steps=NUM_STEPS,
         guidance_scale=CFG,
         view_size=VIEW_SIZE,

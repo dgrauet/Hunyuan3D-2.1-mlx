@@ -151,6 +151,8 @@ class TestMultiviewWrapper:
             "position_image = [[control_images[i + num_view] for i in range(num_view)]]",
             "guidance_scale=3.0",
             "'UniPCMultistepScheduler': 15",
+            "dino_hidden_states = self.dino_v2(input_images[0])",
+            "kwargs['dino_hidden_states'] = dino_hidden_states",
         ):
             assert statement in ref and statement in new, statement
         assert ref[ref.index("if 'pbr' in self.mode"):] == new[new.index("if 'pbr' in self.mode"):]

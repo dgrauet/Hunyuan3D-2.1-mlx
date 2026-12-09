@@ -5,6 +5,7 @@ All tensors use NHWC layout: (B, H, W, C).
 """
 
 import math
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import mlx.core as mx
@@ -14,6 +15,8 @@ import mlx.nn as nn
 # ---------------------------------------------------------------------------
 # Building Blocks
 # ---------------------------------------------------------------------------
+# Every GroupNorm uses eps=1e-6, the value diffusers gives the VAE
+# (``resnet_eps``); MLX defaults to 1e-5.
 
 
 class ResnetBlock2D(nn.Module):
@@ -21,9 +24,9 @@ class ResnetBlock2D(nn.Module):
 
     def __init__(self, in_channels: int, out_channels: int, num_groups: int = 32):
         super().__init__()
-        self.norm1 = nn.GroupNorm(num_groups, in_channels, pytorch_compatible=True)
+        self.norm1 = nn.GroupNorm(num_groups, in_channels, eps=1e-6, pytorch_compatible=True)
         self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
-        self.norm2 = nn.GroupNorm(num_groups, out_channels, pytorch_compatible=True)
+        self.norm2 = nn.GroupNorm(num_groups, out_channels, eps=1e-6, pytorch_compatible=True)
         self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
 
         if in_channels != out_channels:
@@ -56,7 +59,7 @@ class AttentionBlock(nn.Module):
 
     def __init__(self, channels: int, num_groups: int = 32):
         super().__init__()
-        self.group_norm = nn.GroupNorm(num_groups, channels, pytorch_compatible=True)
+        self.group_norm = nn.GroupNorm(num_groups, channels, eps=1e-6, pytorch_compatible=True)
         self.to_q = nn.Linear(channels, channels)
         self.to_k = nn.Linear(channels, channels)
         self.to_v = nn.Linear(channels, channels)
@@ -227,7 +230,7 @@ class Encoder(nn.Module):
 
         self.mid_block = MidBlock2D(block_out_channels[-1])
 
-        self.conv_norm_out = nn.GroupNorm(32, block_out_channels[-1], pytorch_compatible=True)
+        self.conv_norm_out = nn.GroupNorm(32, block_out_channels[-1], eps=1e-6, pytorch_compatible=True)
         # 2 * latent_channels for mean + logvar
         self.conv_out = nn.Conv2d(block_out_channels[-1], 2 * latent_channels, kernel_size=3, padding=1)
 
@@ -269,7 +272,7 @@ class Decoder(nn.Module):
                 UpDecoderBlock2D(in_ch, out_ch, num_layers=3, add_upsample=add_upsample)
             )
 
-        self.conv_norm_out = nn.GroupNorm(32, reversed_channels[-1], pytorch_compatible=True)
+        self.conv_norm_out = nn.GroupNorm(32, reversed_channels[-1], eps=1e-6, pytorch_compatible=True)
         self.conv_out = nn.Conv2d(reversed_channels[-1], out_channels, kernel_size=3, padding=1)
 
     def __call__(self, z: mx.array) -> mx.array:
@@ -291,11 +294,57 @@ class Decoder(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class DiagonalGaussianDistribution(object):
+    """Port of ``diffusers.models.autoencoders.vae.DiagonalGaussianDistribution``.
+
+    ``parameters`` is channels-last: the mean and the log-variance are the
+    two halves of the last axis. ``kl`` and ``nll`` (training) are not
+    ported.
+    """
+
+    def __init__(self, parameters: mx.array, deterministic: bool = False):
+        self.parameters = parameters
+        self.mean, self.logvar = mx.split(parameters, 2, axis=-1)
+        self.logvar = mx.clip(self.logvar, -30.0, 20.0)
+        self.deterministic = deterministic
+        self.std = mx.exp(0.5 * self.logvar)
+        self.var = mx.exp(self.logvar)
+        if self.deterministic:
+            self.var = self.std = mx.zeros_like(self.mean)
+
+    def sample(self, generator: Optional[mx.array] = None) -> mx.array:
+        # MLX: the generator is a PRNG key (mx.random.key); None draws from
+        # the global stream, as a None torch generator does.
+        sample = mx.random.normal(self.mean.shape, dtype=self.parameters.dtype, key=generator)
+        x = self.mean + self.std * sample
+        return x
+
+    def mode(self) -> mx.array:
+        return self.mean
+
+
+@dataclass
+class AutoencoderKLOutput:
+    """Output of ``AutoencoderKLMLX.encode``."""
+
+    latent_dist: DiagonalGaussianDistribution
+
+
+@dataclass
+class DecoderOutput:
+    """Output of ``AutoencoderKLMLX.decode``."""
+
+    sample: mx.array
+
+
 class AutoencoderKLMLX(nn.Module):
     """Stable Diffusion 2.1 VAE ported to MLX.
 
     All tensors are NHWC: (B, H, W, C).
-    Encodes images in [-1, 1] to latents, decodes latents back to images.
+    Encodes images in [-1, 1] to a latent distribution, decodes latents
+    back to images. As in diffusers, neither method applies
+    ``scaling_factor``: the caller multiplies the sampled latents by it and
+    divides by it before decoding.
     """
 
     def __init__(
@@ -314,38 +363,72 @@ class AutoencoderKLMLX(nn.Module):
         self.quant_conv = nn.Conv2d(2 * latent_channels, 2 * latent_channels, kernel_size=1)
         self.post_quant_conv = nn.Conv2d(latent_channels, latent_channels, kernel_size=1)
 
-    def encode(self, x: mx.array) -> mx.array:
-        """Encode image to latent mean (for inference, no sampling).
+    def encode(self, x: mx.array, return_dict: bool = True):
+        """Encode a batch of images into latents.
 
         Args:
-            x: (B, H, W, 3) float32 images in [-1, 1].
+            x: (B, H, W, 3) images in [-1, 1].
+            return_dict: Return an ``AutoencoderKLOutput`` instead of a tuple.
 
         Returns:
-            (B, H/8, W/8, 4) latent mean, scaled by scaling_factor.
+            The posterior over (B, H/8, W/8, 4) latents, as
+            ``AutoencoderKLOutput.latent_dist`` or the first tuple element.
         """
         h = self.encoder(x)
         h = self.quant_conv(h)
-        # Split into mean and logvar along channel axis
-        mean, _logvar = mx.split(h, 2, axis=-1)
-        return mean * self.scaling_factor
+        posterior = DiagonalGaussianDistribution(h)
 
-    def decode(self, z: mx.array) -> mx.array:
-        """Decode latent to image.
+        if not return_dict:
+            return (posterior,)
+
+        return AutoencoderKLOutput(latent_dist=posterior)
+
+    def decode(self, z: mx.array, return_dict: bool = True):
+        """Decode a batch of latents into images.
 
         Args:
-            z: (B, H/8, W/8, 4) latents (already scaled by scaling_factor).
+            z: (B, H/8, W/8, 4) latents, already divided by scaling_factor.
+            return_dict: Return a ``DecoderOutput`` instead of a tuple.
 
         Returns:
-            (B, H, W, 3) decoded image.
+            The (B, H, W, 3) decoded images, as ``DecoderOutput.sample`` or
+            the first tuple element.
         """
-        z = z / self.scaling_factor
         z = self.post_quant_conv(z)
-        return self.decoder(z)
+        dec = self.decoder(z)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        """Encode then decode (for testing roundtrips)."""
-        latent = self.encode(x)
-        return self.decode(latent)
+        if not return_dict:
+            return (dec,)
+
+        return DecoderOutput(sample=dec)
+
+    def __call__(
+        self,
+        sample: mx.array,
+        sample_posterior: bool = False,
+        return_dict: bool = True,
+        generator: Optional[mx.array] = None,
+    ):
+        """Encode then decode.
+
+        Args:
+            sample: Input images.
+            sample_posterior: Sample the posterior instead of taking its mode.
+            return_dict: Return a ``DecoderOutput`` instead of a tuple.
+            generator: PRNG key for the posterior sample.
+        """
+        x = sample
+        posterior = self.encode(x).latent_dist
+        if sample_posterior:
+            z = posterior.sample(generator=generator)
+        else:
+            z = posterior.mode()
+        dec = self.decode(z).sample
+
+        if not return_dict:
+            return (dec,)
+
+        return DecoderOutput(sample=dec)
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +441,7 @@ def convert_vae_weights_to_mlx(pytorch_state_dict: dict) -> dict:
 
     Handles:
     - Conv2d weights: (out_ch, in_ch, kH, kW) -> (out_ch, kH, kW, in_ch)
-    - Linear weights: transpose
+    - Linear weights: unchanged (MLX stores them (out, in) like PyTorch)
     - GroupNorm weight/bias: unchanged
 
     Args:
@@ -381,9 +464,6 @@ def convert_vae_weights_to_mlx(pytorch_state_dict: dict) -> dict:
         if "conv" in key and "weight" in key and value.ndim == 4:
             # Conv2d: PyTorch (out_ch, in_ch, kH, kW) -> MLX (out_ch, kH, kW, in_ch)
             value = np.transpose(value, (0, 2, 3, 1))
-        elif value.ndim == 2 and "norm" not in key:
-            # Linear weight: transpose
-            value = value.T
 
         mlx_weights[key] = mx.array(value)
 

@@ -308,35 +308,3 @@ class TestUniPCScheduler:
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
-
-# ---------------------------------------------------------------------------
-# DINO token pooling
-# ---------------------------------------------------------------------------
-
-class TestPoolDinoTokens:
-    def test_pools_patch_grid_to_16x16(self):
-        from hunyuanpaintpbr_mlx.inference import _pool_dino_tokens
-
-        feat = mx.random.normal((1, 1 + 37 * 37, 8))
-        out = _pool_dino_tokens(feat)
-        assert out.shape == (1, 1 + 16 * 16, 8)
-        # CLS token passes through untouched.
-        np.testing.assert_array_equal(np.array(out[:, 0]), np.array(feat[:, 0]))
-
-    def test_small_grid_is_returned_unchanged(self):
-        from hunyuanpaintpbr_mlx.inference import _pool_dino_tokens
-
-        feat = mx.random.normal((1, 1 + 16 * 16, 8))
-        assert _pool_dino_tokens(feat) is feat
-
-    @pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
-    def test_keeps_input_dtype(self, dtype):
-        """nn.Upsample(mode="linear") returns fp32 for fp16 input.
-
-        An fp32 DINO context upcasts every transformer block of the "full"
-        CFG pass, i.e. one UNet forward out of three ran in fp32.
-        """
-        from hunyuanpaintpbr_mlx.inference import _pool_dino_tokens
-
-        feat = mx.random.normal((1, 1 + 37 * 37, 8)).astype(dtype)
-        assert _pool_dino_tokens(feat).dtype == dtype

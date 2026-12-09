@@ -23,7 +23,8 @@ unified memory.
                           │           │              │
                           │           ▼              ▼
                           │     ┌───────────────────────────────┐
-                          │     │  VAE.encode (×3, frozen)      │
+                          │     │  VAE.encode (×3, frozen),     │
+                          │     │  posterior sample × 0.18215   │
                           │     │  → z_normal, z_pos (6, h, w, 4)│
                           │     │  + raw position_maps (no VAE) │
                           │     └──────────────┬────────────────┘
@@ -37,10 +38,12 @@ unified memory.
                           │     └──────────────┬──────────────────┘
                           ▼                    │
                 ┌─────────────────────┐        │
-                │ DINOv2 (frozen)     │        │
-                │ + ImageProjModel    │        │
-                │ → dino_proj         │        │
-                │   (1, N_tok, 1024)  │        │
+                │ DINOv2 (frozen),    │        │
+                │ 224 px crop, in the │        │
+                │ wrapper → (1,257,C) │        │
+                │ [0, 0, dino] →      │        │
+                │ ImageProjModel →    │        │
+                │ dino_proj (3,1028,C)│        │
                 └──────────┬──────────┘        │
                            │                   │
                            │   ┌───────────────┘
@@ -73,14 +76,15 @@ unified memory.
 │       unet_in = concat(latents, z_normal, z_pos) → (12, h, w, 12)│
 │                                                                   │
 │       ┌─────────── 3 CFG passes (PT-faithful) ───────────┐        │
-│       │  pred_uncond = UNet(unet_in, text=NEG)            │        │
-│       │       no DINO, no ref_features                    │        │
+│       │  pred_uncond = UNet(unet_in, text=NEG,            │        │
+│       │       dino_features=dino_proj[0]  (proj of zeros),│        │
+│       │       no ref_features)                            │        │
 │       │  pred_ref    = UNet(unet_in, text=POS,            │        │
-│       │       ref_features=ref_features)                  │        │
-│       │       no DINO yet                                 │        │
+│       │       ref_features=ref_features,                  │        │
+│       │       dino_features=dino_proj[1]  (proj of zeros))│        │
 │       │  pred_full   = UNet(unet_in, text=POS,            │        │
 │       │       ref_features=ref_features,                  │        │
-│       │       dino_features=dino_proj,                    │        │
+│       │       dino_features=dino_proj[2],                 │        │
 │       │       position_voxel_indices=...)                  │        │
 │       └───────────────────────────────────────────────────┘        │
 │                                                                   │
@@ -296,10 +300,9 @@ to be found.
     JPEG maps themselves are written by the reference code, byte for byte.
   - **Weights.** `multiview_pretrained_path` names the converted weights
     (one repository or directory for the UNet, the VAE, DINOv2 and
-    RealESRGAN) and `realesrgan_ckpt_path` a file in it. The MLX model
-    carries the scheduler and DINOv2 that the reference wrapper sets up
-    itself, and computes the DINO features inside
-    `generate_multiview_pbr`.
+    RealESRGAN); `realesrgan_ckpt_path` and `dino_ckpt_path` name files
+    in it. The MLX model carries the scheduler that the reference wrapper
+    sets up itself.
   - `multiview_cfg_path` is absolute, so the pipeline does not depend on
     the working directory.
   - `mlx_cache_limit_gb` and `_apply_mlx_cache_limit` (the reference
@@ -333,21 +336,35 @@ updated hidden_states**:
 
 Other PT-parity traps to watch for when porting:
 
-- **VAE encode/decode scale**: `vae.encode()` multiplies by
-  `scaling_factor` internally; `vae.decode()` divides by it. Callers
-  must NOT scale again. (We doubled it once and conditioning latents
-  ended up 30x too small.)
+- **VAE encode/decode scale**: as in diffusers, `vae.encode()` returns
+  the posterior and `vae.decode()` takes unscaled latents. The pipeline
+  code multiplies the *sample* of the posterior by `scaling_factor`
+  (`encode_images`) and divides the latents by it before decoding, once
+  each.
+- **Two random streams**: the initial latents come from the seed passed
+  to `generate_multiview_pbr` (the reference's `generator`); the three
+  posterior samples come from the global `mx.random` stream, which the
+  wrapper seeds (`seed_everything(0)`), in the reference order:
+  reference image, normal maps, position maps.
 - **`position_voxel_indices` lookup key**: indexed by the *multiview*
   sequence length `n_views * L`, not per-view `L` — matches
   `multivew_hidden_states.shape[1]` in PT's modules.py.
 - **Dual-stream reference UNet**: the checkpoint ships BOTH a main
   `unet.*` (2.5D) AND a vanilla `unet_dual.*` (plain SD 2.1) for
   reference feature extraction. Must load both.
-- **3-pass CFG DINO/ref routing**: uncond has no DINO/no ref; ref has
-  ref only; full has both. Passing DINO to both ref AND full collapses
-  the `full - ref` guidance term.
-- **DINOv2**: run at native 518x518 with fp32 weights — pos_embed
-  interpolation to 224 amplifies ~450x through 40 blocks.
+- **3-pass CFG DINO/ref routing**: uncond has no ref; ref has ref only;
+  full has ref and DINO. "No DINO" means *zero DINO states*, set before
+  the projection (`pipeline.py:307-312`): uncond and ref still run
+  `attn_dino`, over `ImageProjModel(0)`, which is not zero (bias +
+  LayerNorm). Skipping the attention in those passes is a different
+  model. Passing DINO to both ref AND full collapses the `full - ref`
+  guidance term.
+- **DINOv2**: the reference wrapper feeds it the `AutoImageProcessor`
+  output: shortest edge to 256 (PIL bicubic), 224 px center crop, hence
+  257 tokens. The position embeddings are resized with plain bicubic
+  interpolation, **without antialiasing**; with `antialias=True` the
+  tokens are off by 11% and the error was once blamed on the 224 px
+  input.
 - **Per-material ref-attn V/out**: `attn_refview.processor.to_v_mr` /
   `to_out_mr` exist in the checkpoint and are required for non-albedo
   materials to get reference conditioning.
@@ -361,13 +378,14 @@ Other PT-parity traps to watch for when porting:
 | Conditioning | normal_maps (PIL) | 6 × (512, 512, 3) | RGB float [0,1] |
 | Conditioning | position_maps (PIL) | 6 × (512, 512, 3) | RGB float [0,1] |
 | Conditioning | reference (PIL) | (512, 512, 3) | white background |
-| VAE encoded | z_normal | (6, 64, 64, 4) | scaled by 0.18215 |
-| VAE encoded | z_pos | (6, 64, 64, 4) | scaled by 0.18215 |
+| VAE encoded | z_normal | (6, 64, 64, 4) | posterior sample × 0.18215 |
+| VAE encoded | z_pos | (6, 64, 64, 4) | posterior sample × 0.18215 |
 | Voxel idx | level 0 | (1, 6×4096, 3), vox_res=512 | for L=4096 multiview attn |
 | Voxel idx | level 1 | (1, 6×1024, 3), vox_res=256 | for L=1024 |
 | Voxel idx | level 2 | (1, 6×256, 3), vox_res=128 | for L=256 |
 | Voxel idx | level 3 | (1, 6×64, 3), vox_res=64 | for L=64 |
-| DINOv2 | dino_proj | (1, 4 tokens, 1024) | from ImageProjModel |
+| DINOv2 | dino_hidden_states | (1, 257, 1536) | 224 px crop, from `Dino_v2MLX` in the wrapper |
+| DINOv2 | dino_proj | (3, 1028, 1024) | ImageProjModel of [0, 0, dino]: 4 tokens per DINO token |
 | Ref features | per block | dict[16 blocks] → (1, 4096, C) at L0 | from unet_dual |
 | Latent init | latents | (12, 64, 64, 4) | n_pbr × n_views |
 | UNet input | unet_in | (12, 64, 64, 12) | latent + z_normal + z_pos |
@@ -391,7 +409,7 @@ Other PT-parity traps to watch for when porting:
 | Per-material V/out, RoPE, MDA processors | `hy3dpaint/hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
 | 3D voxel index computation | `hy3dpaint/hunyuanpaintpbr_mlx/unet/voxel_indices.py` |
 | VAE | `hy3dpaint/hunyuanpaintpbr_mlx/vae_mlx.py` |
-| DINOv2 + ImageProjModel | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
+| DINOv2, its image processor, `Dino_v2MLX` wrapper | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
 | UniPC scheduler (v_prediction) | `hy3dpaint/hunyuanpaintpbr_mlx/scheduler_mlx.py` |
 | Metal rasterizer + bake | `hy3dpaint/DifferentiableRenderer/mesh_render_mlx.py` |
 | Mesh load, OBJ/MTL writer, GLB conversion | `hy3dpaint/DifferentiableRenderer/mesh_utils_mlx.py` |

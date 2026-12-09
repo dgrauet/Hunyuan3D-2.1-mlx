@@ -161,3 +161,34 @@ masks, 9420 stamped texels, stamped colors within 2.2e-6 (the port
 accumulates in double, the C++ in float), and a byte-identical uint8 texture
 after `cv2.inpaint`. The port takes 0.9 s where the C++ takes 0.08 s.
 
+
+## UV atlas rasterization: one pass, on the reference texel grid (fixed)
+
+The reference rasterizes the UV atlas in one call
+(`raster_rasterize(vtx_uv, self.uv_idx, resolution=self.texture_size)`), which
+maps texel `(row, col)` to `uv = (col / (W - 1), row / (H - 1))`.
+
+`extract_textiles` instead split atlases of 4096² and more (the default
+`texture_size`) into 4 × 4 tiles, added when a single dispatch of the old
+rasterizer exceeded the Metal command-buffer budget. Each tile was rasterized
+on its own `(W/4 - 1)` grid, so inside a tile the sampled uv drifted from the
+reference by up to 0.75 texel, with the same uv sampled twice across every
+tile seam. On a real mesh (27k vertices, 40k faces, 4096² atlas) 529,066
+texels (5% of the covered ones) got a different face than in one pass, and
+48k texels on island borders flipped between covered and empty in each
+direction.
+
+The tile-binned rasterizer of mlx-arsenal 0.19 takes 26 ms for that atlas in
+one pass (82 ms at 8192²), so the tiling is gone. Two more reference
+mismatches in the same code went with it:
+
+- the atlas was rasterized with `pos_idx` instead of `uv_idx` (no effect in
+  the pipeline, where `load_mesh` sets them equal as the reference does, but
+  wrong for a mesh with split UV islands);
+- `fast_bake_texture` had two extra merge modes (`face_wta`, `wta`) that the
+  reference does not have and nothing used.
+
+End to end on `case_2` (same mesh, six views rendered from the textured
+result): the views differ from the tiled run by 1.0/255 on average over the
+foreground, 0.7% of its pixels by more than 20/255; Stage 2 takes 435 s
+(432 s before).

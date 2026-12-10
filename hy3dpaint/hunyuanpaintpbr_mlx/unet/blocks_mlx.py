@@ -291,85 +291,34 @@ class BasicTransformerBlock(nn.Module):
         hidden_states = attn_out + hidden_states
 
         # --- Step 2: Reference attention (if features provided) ---
-        # Matches PyTorch modules.py lines 586-609:
-        #   query = rearrange(norm_hidden_states,
-        #                     "(b n_pbr n) l c -> b n_pbr (n l) c")[:, 0]  # albedo only
-        #   out   = attn_refview(query, condition_embed)
-        #   scatter back to albedo samples; MR samples get zero (processed
-        #   inside attn_refview via processor for material-specific V/out, but
-        #   the MLX port uses albedo-only residual here)
+        # modules.py:586-609. The query is the albedo half of
+        # norm_hidden_states; RefAttnProcessor2_0 returns the residual of
+        # every material.
         ref_features = kwargs.get("ref_features")
         if has_25d and hasattr(self, "attn_refview") and ref_features is not None:
             block_id = getattr(self, "_block_id", None)
             if block_id is not None and block_id in ref_features:
-                ref_ctx = ref_features[block_id]  # (B_ref, n_ref*L, C)
+                condition_embed = ref_features[block_id]  # (B_ref, n_ref*L, C)
                 B_total, L, C = hidden_states.shape
                 nv = max(int(n_views) if n_views else 1, 1)
                 np_ = max(int(n_pbr) if n_pbr else 1, 1)
                 B_batch = B_total // (np_ * nv)
 
-                # Reshape: (B*n_pbr*n_views, L, C) -> (B, n_pbr, n_views, L, C)
-                # PT modules.py:586-609 takes albedo only as the query but
-                # then RefAttnProcessor2_0 internally produces a per-material
-                # output by applying material-specific V/out projections
-                # (to_v_mr / to_out_mr from the processor). Albedo uses the
-                # plain attn_refview.to_v / to_out.
-                nh = norm_hs.reshape(B_batch, np_, nv, L, C)
-                query_albedo = nh[:, 0].reshape(B_batch, nv * L, C)  # (B, nv*L, C)
+                #! Only using albedo features for reference attention
+                ref_norm_hidden_states = norm_hs.reshape(B_batch, np_, nv * L, C)[:, 0]
 
-                if ref_ctx.shape[0] < query_albedo.shape[0]:
-                    ref_ctx = mx.broadcast_to(
-                        ref_ctx,
-                        (query_albedo.shape[0],) + ref_ctx.shape[1:],
+                if condition_embed.shape[0] < B_batch:
+                    condition_embed = mx.broadcast_to(
+                        condition_embed, (B_batch,) + condition_embed.shape[1:]
                     )
 
-                attn = self.attn_refview
-                heads = attn.heads
-                head_dim = attn.dim_head
-
-                def _split_heads(t, B):
-                    return t.reshape(B, -1, heads, head_dim).transpose(0, 2, 1, 3)
-
-                # Q, K shared across materials (computed from albedo query +
-                # ref ctx). V depends on material — albedo uses to_v, MR uses
-                # processor.to_v_mr. Attention scores are the same for all
-                # materials (same Q, same K), so we compute scores once and
-                # reuse.
-                q = _split_heads(attn.to_q(query_albedo), query_albedo.shape[0])
-                k = _split_heads(attn.to_k(ref_ctx), ref_ctx.shape[0])
-                scale = head_dim ** -0.5
-
-                ref_out_per_mat = []
-                for mat_i in range(np_):
-                    if mat_i == 0:
-                        v_proj = attn.to_v
-                        out_proj = attn.to_out
-                    else:
-                        # PBR materials beyond albedo use the per-material
-                        # processor weights (to_v_mr, to_out_mr).
-                        proc = getattr(attn, "processor", None)
-                        if proc is None or not hasattr(proc, "to_v_mr"):
-                            ref_out_per_mat.append(
-                                mx.zeros((B_batch, nv * L, C), dtype=q.dtype)
-                            )
-                            continue
-                        v_proj = proc.to_v_mr
-                        out_proj = proc.to_out_mr
-
-                    v = _split_heads(v_proj(ref_ctx), ref_ctx.shape[0])
-                    attn_out = mx.fast.scaled_dot_product_attention(
-                        q, k, v, scale=scale,
-                    )
-                    attn_out = attn_out.transpose(0, 2, 1, 3).reshape(
-                        B_batch, nv * L, C
-                    )
-                    ref_out_per_mat.append(out_proj(attn_out))
-
-                # (B, np, nv*L, C) -> (B, np, nv, L, C) -> (B*np*nv, L, C)
-                ref_out_full = mx.stack(ref_out_per_mat, axis=1)
-                ref_out_full = ref_out_full.reshape(B_batch, np_, nv, L, C)
-                ref_out_flat = ref_out_full.reshape(B_total, L, C)
-                hidden_states = hidden_states + ref_out_flat
+                attn_output = self.attn_refview.processor(
+                    self.attn_refview,
+                    ref_norm_hidden_states,
+                    encoder_hidden_states=condition_embed,
+                )  # b n_pbr (n l) c
+                attn_output = attn_output.reshape(B_total, L, C)
+                hidden_states = attn_output + hidden_states
 
         # --- Step 3: Multiview attention (with optional 3D RoPE) ---
         if has_25d and n_views > 1:
@@ -489,7 +438,9 @@ class Transformer2DModel(nn.Module):
         inner_dim = num_attention_heads * attention_head_dim
         self.in_channels = in_channels
 
-        self.norm = nn.GroupNorm(norm_num_groups, in_channels, pytorch_compatible=True)
+        # diffusers' Transformer2DModel builds this norm with eps=1e-6; the
+        # resnet norms keep the UNet's norm_eps (1e-5, MLX's default).
+        self.norm = nn.GroupNorm(norm_num_groups, in_channels, eps=1e-6, pytorch_compatible=True)
         self.proj_in = nn.Linear(in_channels, inner_dim)
 
         self.transformer_blocks = [

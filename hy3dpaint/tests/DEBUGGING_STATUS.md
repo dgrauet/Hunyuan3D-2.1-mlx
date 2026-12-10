@@ -15,6 +15,10 @@
 | up_block_0 | 1.7e-4 | ✅ MATCH |
 | **Full UNet final** | **1.17e-5** | **✅ MATCH** |
 
+This table is the plain SD 2.1 UNet, without the 2.5D attention paths. The
+whole paint pipeline against the reference one is in
+[the last section](#the-25d-unet-against-the-reference-pipeline-fixed).
+
 ## Root cause (identified and fixed)
 
 **Diffusers `attention_head_dim` config is a misnomer — it specifies `num_heads`, not per-head dim.**
@@ -69,7 +73,8 @@ Final line should show `[final] max_abs=1.17e-05 [MATCH]`. All six layers
    texture and confirm textures are now coherent (not cyan/white).
 2. If textures appear but quality lags, investigate remaining 2.5D paths
    (MDA, reference, multiview, DINO) — these were disabled in the above
-   plain-UNet validation but re-engaged during actual inference.
+   plain-UNet validation but re-engaged during actual inference. Done
+   later: see the last section, two of them were wrong.
 
 ## VAE encoder downsample padding (fixed)
 
@@ -414,15 +419,115 @@ input image does not show from the front. `smeltr`: same kernels as the
 previous recording, all fp16 on the hot path; the fp32 copy that the token
 pooling issued 680 times is gone.
 
-Not compared with the PyTorch pipeline end to end: the components are
-(DINOv2 and the VAE at full scale, with the reference weights), the
-denoising loop is not.
+Not compared with the PyTorch pipeline end to end at that point; the next
+section does it, and fixes the two differences noted then (truncated
+output quantization, float32 voxel indices).
 
-Still different from the reference in `generate_multiview_pbr`, found while
-reading it and not touched here:
+## The 2.5D UNet against the reference pipeline (fixed)
 
-- The decoded images are quantized with a truncating `astype(np.uint8)`;
-  the reference rounds (`VaeImageProcessor.postprocess`). Half a level
-  darker on average.
-- The voxel indices of the position RoPE are computed in float32; the
-  reference computes them in fp16 (`position.half()`), sums included.
+Until here, only the plain SD 2.1 UNet, the VAE, the scheduler and DINOv2
+had been compared with PyTorch. The reference `UNet2p5DConditionModel` and
+`HunyuanPaintPipeline` now run next to the MLX code
+(`tests/compare_paint_pipeline_pytorch.py`: CPU, float32, weights rounded
+to fp16, same initial latents and posterior noise on both sides). The MLX
+loop was far from the reference; two defects account for it.
+
+**Reference attention.** `RefAttnProcessor2_0` computes one attention for
+both materials: the values `[to_v(ref), to_v_mr(ref)]` are concatenated on
+the channel axis, reshaped to `(heads, 2 * head_dim)`, and the output is
+split in two halves that go to `to_out` and `to_out_mr`. The reshape does
+not keep the materials apart: head `h` gets the chunks `2h` and `2h + 1` of
+the concatenation. With the 5 heads of the first level, `to_out` receives
+the albedo values of heads 0, 2, 4 and the mr values of heads 1, 3. The MLX
+block ran one clean attention per material, with the same weights. This is
+the path that carries the appearance of the input image.
+
+**Voxel indices of the multiview RoPE.** `compute_discrete_voxel_indice`
+begins with `position = position.half()`. The pipeline passes an fp16
+tensor, so this is the tensor itself, and the masked assignment that
+follows zeroes the background in the caller's maps. The first of the four
+resolutions is computed as written; the three coarser ones find zeros where
+the background was, count them as valid, and average them into the cells of
+the silhouette. The MLX port computed every level from clean maps, in
+float32. On the `case_2` position maps (512 px, 6 views), share of the
+tokens that carry a position and get another index:
+
+| grid | voxels | differ | by more than 1 |
+|---|---|---|---|
+| 64 | 512 | 22% | 0 |
+| 32 | 256 | 46% | 40% (up to 225) |
+| 16 | 128 | 67% | 58% |
+| 8 | 64 | 94% | 77% |
+
+The first line is the fp16 arithmetic alone, the others the background.
+The port now does what the reference does, in numpy: IEEE half
+arithmetic, the cell sums accumulated in float32 and rounded to fp16
+(`sum_functor<Half, float>` on CUDA, same result on CPU; MLX accumulates
+half sums in half and is off by up to 2.6 over a 4,096 pixel cell), and
+the in-place edit. The indices are equal to torch's, entry for entry.
+
+Also fixed: the GroupNorm of `Transformer2DModel` used eps 1e-5 where
+diffusers builds it with 1e-6 (the resnets do use 1e-5); the decoded
+images were truncated to 8 bits, in fp16, where the reference converts to
+float32 and rounds; `cam_mapping` wrapped the azimuth, which the reference
+does not (no effect: the wrapper passes no azimuths).
+
+**One UNet forward** (the three guidance batches, 2 views, 16 x 16
+latents, real weights, MLX in float32), relative error of the noise
+prediction against the reference:
+
+| | uncond | ref | full | guided |
+|---|---|---|---|---|
+| before | 9.4% | 32% | 33% | 81% |
+| reference voxel indices | 0.002% | 32% | 33% | 81% |
+| + reference attention layout | 0.002% | 0.002% | 0.003% | 0.006% |
+| + GroupNorm eps | 0.0002% | 0.0003% | 0.0003% | 0.001% |
+
+**The whole pipeline**, 15 steps on the `case_2` inputs, against the
+reference images (0 to 255):
+
+| | latents, last step | images, mean | pixels off by > 20 |
+|---|---|---|---|
+| 256 px, 6 views: before (fp16) | 53% | 16.6 | 54% |
+| 256 px, 6 views: after, fp16 (what runs) | 1.1% | 0.23 | 0.04% |
+| 256 px, 6 views: after, float32 | 0.5% | 0.05 | 0.00% |
+| 512 px, 2 views: before (fp16) | 62% | 11.4 | 19% |
+| 512 px, 2 views: after, fp16 | 0.9% | 0.23 | 0.04% |
+| 512 px, 2 views: after, float32 | 0.3% | 0.05 | 0.00% |
+
+Before, the albedo was washed out (the blue of the hair and of the tail
+mostly gone) and the metallic-roughness views had a green cast on their
+background and stray yellow and red areas. 6 views at 512 px do not fit on
+the CPU with torch (the multiview attention has 24,576 tokens), hence the
+two smaller configurations, which cover the 6-view batch and the 512 px
+resolutions separately.
+
+The remaining difference is rounding, amplified step after step: it is
+0.03% after the first step. In the float32 rows the MLX latents are still
+fp16 (the loop keeps them so); with float32 latents the first step is at
+0.008%. How fast it grows depends on the inputs: on the maps of a sphere
+with the same reference image, which is the default of the script, the
+last step is at 5% in fp16 and 2% in float32, and the images at 1.3/255.
+
+What the comparison does not cover: the reference ran in float32 on the
+CPU, not in fp16 on CUDA. The fp16 arithmetic of the voxel indices is
+reproduced exactly; the rest of the fp16 behaviour is MLX's.
+
+**Full size** (512 px, 6 views, `case_2`, same mesh and same noise as the
+previous section's last run): the generated albedo views move by 9.3/255 on
+average (16% of the pixels by more than 20/255), the metallic-roughness
+views by 6.2/255, the rendered views of the textured mesh by 40/255 (71% of
+the foreground pixels by more than 20/255). The tail is now the blue,
+iridescent one of the input image instead of grey scales, the cheeks and
+the jewellery have their colors, and the olive tint under the tail is gone.
+Stage 2 takes 358 s (357 s before). `smeltr`: the same float32 kernels as
+the previous recording, with the same dispatch counts; the hot path is
+fp16.
+
+Left as it was: `generate_multiview_pbr` and the 2.5D transformer block
+compute what the reference computes, but they are not laid out like
+`pipeline.py` and `modules.py` (no `HunyuanPaintPipelineMLX`, no
+`UNet2p5DConditionModelMLX`, three sequential guidance passes instead of
+one batch of three). `SelfAttnProcessor` and `PoseRoPEAttnProcessor` in
+`attn_processor_mlx.py` are not used by the UNet, which has that code
+inline.

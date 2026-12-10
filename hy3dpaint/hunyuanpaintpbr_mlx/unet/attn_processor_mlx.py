@@ -1,7 +1,7 @@
 """MLX attention processors for HunyuanPaintPBR UNet.
 
-Ports: RotaryEmbedding, AttnCore, SelfAttnProcessor2_0,
-PoseRoPEAttnProcessor2_0, RefAttnProcessor2_0.
+RotaryEmbedding, ImageProjModel and RefAttnProcessor2_0 are the ones the
+UNet uses; RefAttnProcessor2_0 is a port of the reference class.
 """
 
 import math
@@ -363,51 +363,89 @@ class PoseRoPEAttnProcessor(nn.Module):
         return self.to_out(attn_out)
 
 
-class RefAttnProcessor(nn.Module):
-    """Reference cross-attention with shared Q/K, material-specific V."""
+class RefAttnProcessor2_0(nn.Module):
+    """
+    Reference attention processor with shared value computation across PBR materials.
 
-    def __init__(
-        self,
-        query_dim: int = 768,
-        num_heads: int = 8,
-        pbr_settings: tuple = ("albedo", "mr"),
-    ):
+    Port of ``RefAttnProcessor2_0``. The query and the key are computed
+    once; the values of all the materials go through one attention, and
+    the output is split into one piece per material.
+
+    The split does not give each material the attention over its own
+    values. The values are concatenated on the channel axis,
+    ``[to_v(x), to_v_mr(x)]``, and that vector is cut into ``heads``
+    groups of ``n_pbr * head_dim``: head ``h`` gets the chunks ``2h`` and
+    ``2h + 1`` of the concatenation, in units of ``head_dim``. The output
+    of every head is then split in two, the first half going to ``to_out``
+    and the second to ``to_out_mr``. With 5 heads, albedo values ``a0..a4``
+    and mr values ``m0..m4``, ``to_out`` receives ``a0 a2 a4 m1 m3`` and
+    ``to_out_mr`` receives ``a1 a3 m0 m2 m4``. The checkpoint was trained
+    this way, so this is the layout to keep.
+    """
+
+    def __init__(self, query_dim: int, pbr_setting=("albedo", "mr"), **kwargs):
         super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = query_dim // num_heads
-        self.pbr_settings = pbr_settings
-        self.to_q = nn.Linear(query_dim, query_dim)
-        self.to_k = nn.Linear(query_dim, query_dim)
+        self._pbr_settings = tuple(pbr_setting)
+        # register_pbr_modules(["v_only", "out"])
+        for pbr_token in self._pbr_settings:
+            if pbr_token == "albedo":
+                continue
+            setattr(self, f"to_v_{pbr_token}", nn.Linear(query_dim, query_dim, bias=False))
+            setattr(self, f"to_out_{pbr_token}", nn.Linear(query_dim, query_dim))
 
-        # Per-material value + output projections
-        for token in pbr_settings:
-            setattr(self, f"to_v_{token}", nn.Linear(query_dim, query_dim))
-            setattr(self, f"to_out_{token}", nn.Linear(query_dim, query_dim))
+    @property
+    def pbr_settings(self):
+        return self._pbr_settings
 
     def __call__(
         self,
+        attn,
         hidden_states: mx.array,
-        encoder_hidden_states: mx.array,
+        encoder_hidden_states: Optional[mx.array] = None,
     ) -> mx.array:
         """
+        Apply reference attention with shared Q/K and separate V projections.
+
         Args:
-            hidden_states: (B, N_gen*L, C) — generated features (query).
-            encoder_hidden_states: (B, N_ref*L, C) — reference features (key/value).
+            attn: Attention module instance (``attn_refview``)
+            hidden_states: (B, L, C) queries
+            encoder_hidden_states: (B, L_ref, C) reference features
 
         Returns:
-            (B, N_pbr, N_gen*L, C) — per-material outputs.
+            Stacked attention output for all PBR material types,
+            (B, N_pbr, L, C)
         """
-        query = reshape_for_attention(self.to_q(hidden_states), self.num_heads)
-        key = reshape_for_attention(self.to_k(encoder_hidden_states), self.num_heads)
+        batch_size = encoder_hidden_states.shape[0]
 
-        results = []
-        for token in self.pbr_settings:
-            to_v = getattr(self, f"to_v_{token}")
-            to_out = getattr(self, f"to_out_{token}")
-            value = reshape_for_attention(to_v(encoder_hidden_states), self.num_heads)
+        query = attn.to_q(hidden_states)
+        key = attn.to_k(encoder_hidden_states)
 
-            attn_out = scaled_dot_product_attention(query, key, value)
-            attn_out = reshape_from_attention(attn_out)
-            results.append(to_out(attn_out))
+        # Concatenate values from all PBR settings
+        value_list = [attn.to_v(encoder_hidden_states)]
+        for token in ["_" + token for token in self.pbr_settings if token != "albedo"]:
+            value_list.append(getattr(self, f"to_v{token}")(encoder_hidden_states))
+        value = mx.concatenate(value_list, axis=-1)
 
-        return mx.stack(results, axis=1)  # (B, N_pbr, N_gen*L, C)
+        # Reshape for attention
+        inner_dim = key.shape[-1]
+        head_dim = inner_dim // attn.heads
+
+        query = query.reshape(batch_size, -1, attn.heads, head_dim).transpose(0, 2, 1, 3)
+        key = key.reshape(batch_size, -1, attn.heads, head_dim).transpose(0, 2, 1, 3)
+        value = value.reshape(batch_size, -1, attn.heads, value.shape[-1] // attn.heads).transpose(0, 2, 1, 3)
+
+        # Compute attention
+        hidden_states = mx.fast.scaled_dot_product_attention(query, key, value, scale=head_dim ** -0.5)
+
+        # Split and process each PBR setting output
+        output_hidden_states_list = []
+        for i in range(len(self.pbr_settings)):
+            hs = hidden_states[..., i * head_dim:(i + 1) * head_dim]
+            hs = hs.transpose(0, 2, 1, 3).reshape(batch_size, -1, attn.heads * head_dim)
+            token_suffix = "_" + self.pbr_settings[i] if self.pbr_settings[i] != "albedo" else ""
+            target = attn if self.pbr_settings[i] == "albedo" else self
+
+            hs = getattr(target, f"to_out{token_suffix}")(hs)
+            output_hidden_states_list.append(hs)
+
+        return mx.stack(output_hidden_states_list, axis=1)

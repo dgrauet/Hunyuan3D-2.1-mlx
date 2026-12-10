@@ -12,7 +12,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from hunyuanpaintpbr_mlx.unet.attn_processor_mlx import (
     ImageProjModel,
     PoseRoPEAttnProcessor,
-    RefAttnProcessor,
     RotaryEmbedding,
     SelfAttnProcessor,
     reshape_for_attention,
@@ -151,16 +150,6 @@ class TestPoseRoPEAttnProcessor:
         out = proc(hs, position_indices=pos_idx)
         mx.synchronize()
         assert out.shape == (2, 384, 768)
-
-
-class TestRefAttnProcessor:
-    def test_output_shape(self):
-        proc = RefAttnProcessor(query_dim=768, num_heads=8, pbr_settings=("albedo", "mr"))
-        hs = mx.random.normal((1, 384, 768))
-        ref = mx.random.normal((1, 64, 768))
-        out = proc(hs, ref)
-        mx.synchronize()
-        assert out.shape == (1, 2, 384, 768)
 
 
 # ---------------------------------------------------------------------------

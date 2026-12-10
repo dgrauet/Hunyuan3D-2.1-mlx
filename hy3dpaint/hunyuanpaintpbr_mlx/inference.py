@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from .load_model import HunyuanPaintModelMLX, extract_reference_features
+from .unet.voxel_indices import calc_multires_voxel_idxs
 
 
 def encode_images(model: HunyuanPaintModelMLX, images: mx.array) -> mx.array:
@@ -43,15 +44,14 @@ def encode_images(model: HunyuanPaintModelMLX, images: mx.array) -> mx.array:
     return latents
 
 
-def _cam_mapping(azim: float) -> float:
-    """View-dependent guidance scale (per the original pipeline)."""
-    azim = azim % 360
-    if 0 <= azim < 90:
-        return azim / 90.0 + 1.0
-    elif 90 <= azim < 330:
+def cam_mapping(azim):
+    """View-dependent guidance scale (``denoise`` in the reference pipeline)."""
+    if azim < 90 and azim >= 0:
+        return float(azim) / 90.0 + 1
+    elif azim >= 90 and azim < 330:
         return 2.0
     else:
-        return -azim / 90.0 + 5.0
+        return -float(azim) / 90.0 + 5.0
 
 
 def generate_multiview_pbr(
@@ -139,21 +139,16 @@ def generate_multiview_pbr(
     z_pos = encode_images(model, images_position)[0]  # (N, h, w, 4)
     mx.synchronize()
 
-    # Multi-resolution voxel indices for 3D RoPE in multiview attention.
-    # Built from the raw position maps (NOT the VAE-encoded latents).
-    from .unet.voxel_indices import calc_multires_voxel_idxs
-    pos_resized = []
-    for pm in position_maps:
-        if pm.dtype == np.uint8:
-            pm = pm.astype(np.float32) / 255.0
-        from PIL import Image as PILImage
-        pil = PILImage.fromarray((pm * 255).astype(np.uint8)).resize(
-            (view_size, view_size)
-        )
-        pos_resized.append(np.array(pil).astype(np.float32) / 255.0)
-    # (N, H, W, 3) -> (1, N, 3, H, W)
-    pos_np = np.stack(pos_resized).transpose(0, 3, 1, 2)[None]
-    voxel_indices = calc_multires_voxel_idxs(pos_np)
+    # Multi-resolution voxel indices for the 3D RoPE of the multiview
+    # attention (modules.py:986-996), from the fp16 position maps that were
+    # just encoded: cached_condition["position_maps"] in the reference.
+    position_maps = np.array(images_position).transpose(0, 1, 4, 2, 3)  # (1, N, 3, H, W) fp16
+    H = latent_size
+    position_voxel_indices = calc_multires_voxel_idxs(
+        position_maps,
+        grid_resolutions=[H, H // 2, H // 4, H // 8],
+        voxel_resolutions=[H * 8, H * 4, H * 2, H],
+    )
 
     # ------------------------------------------------------------------
     # 2. DINO features
@@ -217,11 +212,11 @@ def generate_multiview_pbr(
     # ------------------------------------------------------------------
     # 4. View-dependent guidance scale
     # ------------------------------------------------------------------
-    view_scales = [_cam_mapping(a) for a in camera_azims]
-    # Repeat for materials: [albedo_scales, mr_scales]
-    view_scale_flat = np.array(view_scales * n_pbr, dtype=np.float32)
-    # fp16 so the CFG combine below stays in the model dtype
-    view_scale = mx.array(view_scale_flat)[:, None, None, None].astype(mx.float16)  # (12, 1, 1, 1)
+    # Repeated over the materials: [albedo scales, mr scales]. Cast to the
+    # model dtype like the reference (.to(noise_pred_uncond)), so that the
+    # CFG combination below stays in fp16.
+    view_scale = np.tile(np.asarray([cam_mapping(azim) for azim in camera_azims]), n_pbr)
+    view_scale = mx.array(view_scale.astype(np.float16))[:, None, None, None]  # (12, 1, 1, 1)
 
     # ------------------------------------------------------------------
     # 5. Prepare condition latents for concat
@@ -291,7 +286,7 @@ def generate_multiview_pbr(
             # Slice voxel indices to the current chunk's views
             chunk_view_ids = list(range(v_start, v_end))
             chunk_voxel = {}
-            for seq_len, vd in voxel_indices.items():
+            for seq_len, vd in position_voxel_indices.items():
                 vi_full = vd["voxel_indices"]  # (1, n_views * GxG, 3)
                 gxg = vi_full.shape[1] // n_views
                 # Pick this chunk's views
@@ -363,20 +358,17 @@ def generate_multiview_pbr(
     for idx in range(n_total):
         z_i = latents[idx : idx + 1]
         dec_i = model.vae.decode(z_i / model.vae.scaling_factor, return_dict=False)[0]
-        img_i = mx.clip((dec_i + 1) / 2, 0, 1)
+        # VaeImageProcessor.postprocess: denormalize, then to float32 numpy.
+        img_i = mx.clip(dec_i / 2 + 0.5, 0, 1)
         mx.synchronize()
-        all_images.append(np.array(img_i[0]))
+        all_images.append(np.array(img_i[0]).astype(np.float32))
         if (idx + 1) % n_views == 0:
             print(f"    decoded {idx + 1}/{n_total}")
 
+    # VaeImageProcessor.numpy_to_pil: rounded, not truncated.
+    all_images = [(image * 255).round().astype("uint8") for image in all_images]
     result = {
-        "albedo": [
-            (all_images[i] * 255).astype(np.uint8)
-            for i in range(n_views)
-        ],
-        "mr": [
-            (all_images[n_views + i] * 255).astype(np.uint8)
-            for i in range(n_views)
-        ],
+        "albedo": all_images[:n_views],
+        "mr": all_images[n_views:],
     }
     return result

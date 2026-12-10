@@ -16,7 +16,7 @@ from .scheduler_mlx import UniPCMultistepSchedulerMLX
 from .vae_mlx import AutoencoderKLMLX
 from .unet.blocks_mlx import Attention
 from .unet.unet_mlx import UNet2DConditionModelMLX
-from .unet.attn_processor_mlx import ImageProjModel
+from .unet.attn_processor_mlx import ImageProjModel, RefAttnProcessor2_0
 
 
 # ---------------------------------------------------------------------------
@@ -33,17 +33,6 @@ class MDAProcessor(nn.Module):
         super().__init__()
         self.to_q_mr = nn.Linear(dim, dim, bias=False)
         self.to_k_mr = nn.Linear(dim, dim, bias=False)
-        self.to_v_mr = nn.Linear(dim, dim, bias=False)
-        self.to_out_mr = nn.Linear(dim, dim)
-
-
-class RefProcessor(nn.Module):
-    """Reference attention: material-specific V and out projections.
-
-    Key path: attn_refview.processor.to_{v,out}_mr.*
-    """
-    def __init__(self, dim: int):
-        super().__init__()
         self.to_v_mr = nn.Linear(dim, dim, bias=False)
         self.to_out_mr = nn.Linear(dim, dim)
 
@@ -85,7 +74,7 @@ def _enhance_transformer_block(block, dim: int, cross_attention_dim: int):
         heads=heads,
         dim_head=head_dim,
     )
-    block.attn_refview.processor = RefProcessor(dim)
+    block.attn_refview.processor = RefAttnProcessor2_0(query_dim=dim)
 
 
 def _assign_block_ids(unet: UNet2DConditionModelMLX) -> None:

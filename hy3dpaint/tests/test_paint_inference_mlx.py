@@ -3,7 +3,8 @@
 A stand-in model records what the VAE, the UNet and the DINO projection
 receive, to check the statements ported from ``hunyuanpaintpbr/pipeline.py``:
 posterior sampling in ``encode_images``, the DINO states of the three
-classifier-free guidance batches, and the two random streams.
+classifier-free guidance batches, the two random streams, the voxel indices
+of the position RoPE and the quantization of the decoded images.
 """
 
 import os
@@ -16,7 +17,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from hunyuanpaintpbr_mlx.inference import encode_images, generate_multiview_pbr  # noqa: E402
+from hunyuanpaintpbr_mlx.inference import cam_mapping, encode_images, generate_multiview_pbr  # noqa: E402
+from hunyuanpaintpbr_mlx.unet.voxel_indices import calc_multires_voxel_idxs  # noqa: E402
 from hunyuanpaintpbr_mlx.vae_mlx import DiagonalGaussianDistribution  # noqa: E402
 
 VIEW_SIZE = 64
@@ -33,6 +35,7 @@ class FakeVAE:
         self.quant_conv = SimpleNamespace(weight=mx.zeros((1,), dtype=dtype))
         self.encoded = []
         self.decoded = []
+        self.decode_value = 0.0
 
     @staticmethod
     def mean_of(x):
@@ -47,7 +50,7 @@ class FakeVAE:
 
     def decode(self, z, return_dict=True):
         self.decoded.append(z)
-        dec = mx.zeros((z.shape[0], z.shape[1] * 8, z.shape[2] * 8, 3), dtype=z.dtype)
+        dec = mx.full((z.shape[0], z.shape[1] * 8, z.shape[2] * 8, 3), self.decode_value, dtype=z.dtype)
         return (dec,) if not return_dict else SimpleNamespace(sample=dec)
 
 
@@ -59,6 +62,17 @@ class FakeUNet:
     def __call__(self, x, t, text, **kwargs):
         self.calls.append(SimpleNamespace(x=x, t=t, text=text, kwargs=kwargs))
         return mx.zeros((*x.shape[:-1], 4), dtype=x.dtype)
+
+
+class ConstantUNet(FakeUNet):
+    """Predicts a constant that depends on whether reference features are given."""
+
+    UNCOND, REF = 0.25, 1.0
+
+    def __call__(self, x, t, text, **kwargs):
+        super().__call__(x, t, text, **kwargs)
+        value = self.REF if "ref_features" in kwargs else self.UNCOND
+        return mx.full((*x.shape[:-1], 4), value, dtype=x.dtype)
 
 
 class FakeScheduler:
@@ -227,3 +241,69 @@ class TestDecode:
         for images in out.values():
             assert len(images) == N_VIEWS
             assert all(im.shape == (VIEW_SIZE, VIEW_SIZE, 3) and im.dtype == np.uint8 for im in images)
+
+    @pytest.mark.parametrize("level", [100.75, 37.6, 254.7])
+    def test_images_are_rounded_to_8_bits(self, model, level):
+        """``VaeImageProcessor.numpy_to_pil`` rounds; a plain cast truncates."""
+        model.vae.decode_value = (level / 255.0 - 0.5) * 2.0
+        out = _generate(model)
+        for image in out["albedo"] + out["mr"]:
+            assert (image == round(level)).all()
+
+    def test_decoded_images_are_clipped(self, model):
+        model.vae.decode_value = 3.0
+        assert all((image == 255).all() for image in _generate(model)["albedo"])
+        model.vae.decode_value = -3.0
+        assert all((image == 0).all() for image in _generate(model)["mr"])
+
+
+class TestPositionVoxelIndices:
+    def test_come_from_the_fp16_position_maps_at_the_latent_resolutions(self, model):
+        """modules.py:991-995: grids H .. H/8 and voxels 8H .. H, H the latent size."""
+        inputs = _inputs()
+        _generate(model)
+        H = VIEW_SIZE // 8
+        position_maps = np.stack(inputs["position_maps"]).astype(np.float16).transpose(0, 3, 1, 2)[None]
+        expected = calc_multires_voxel_idxs(
+            position_maps, [H, H // 2, H // 4, H // 8], [H * 8, H * 4, H * 2, H]
+        )
+        for call in model.unet.calls:
+            seen = call.kwargs["position_voxel_indices"]
+            assert list(seen) == [N_VIEWS * g * g for g in (H, H // 2, H // 4, H // 8)]
+            for length in expected:
+                assert seen[length]["voxel_resolution"] == expected[length]["voxel_resolution"]
+                assert mx.array_equal(seen[length]["voxel_indices"], expected[length]["voxel_indices"]).item()
+
+    def test_the_encoded_position_maps_are_not_the_edited_ones(self, model):
+        """The voxel indices zero the background of their copy, after the VAE saw the maps."""
+        inputs = _inputs()
+        inputs["position_maps"][0][:8, :8] = 1.0
+        mx.random.seed(0)
+        generate_multiview_pbr(model, **inputs)
+        position = model.vae.encoded[2]
+        assert position[0, :8, :8].min().item() == 1.0
+
+
+class TestCamMapping:
+    def test_reference_values(self):
+        assert cam_mapping(0) == 1.0
+        assert cam_mapping(45) == 1.5
+        assert cam_mapping(90) == cam_mapping(180) == cam_mapping(329) == 2.0
+        assert cam_mapping(330) == pytest.approx(4 / 3)
+        # The reference does not wrap the azimuth.
+        assert cam_mapping(-90) == 6.0
+
+    @pytest.mark.parametrize("camera_azims,scales", [(None, [1.0, 1.0]), ([0, 90], [1.0, 2.0])])
+    def test_guidance_uses_the_view_scale(self, model, camera_azims, scales):
+        """uncond + g * s * (ref - uncond) + g * s * (full - ref), s = 1 without azimuths.
+
+        The reference wrapper passes no camera_azims.
+        """
+        model.unet = ConstantUNet()
+        model.scheduler.step = lambda model_output, timestep, sample: model_output
+        _generate(model, camera_azims=camera_azims)
+        guided = mx.concatenate(model.vae.decoded, axis=0) * FakeVAE.scaling_factor
+        uncond, ref = ConstantUNet.UNCOND, ConstantUNet.REF
+        for index, scale in enumerate(scales * 2):  # albedo views, then mr views
+            expected = uncond + 3.0 * scale * (ref - uncond)
+            assert np.allclose(np.array(guided[index]), expected, rtol=2e-3)

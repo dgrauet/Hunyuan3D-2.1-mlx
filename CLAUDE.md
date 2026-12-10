@@ -29,5 +29,5 @@ This fork must stay trivially mergeable with upstream:
 
 - `.venv` is a uv-managed Python 3.12 env (`uv pip install --python .venv/bin/python <pkg>`); it has no pip.
 - e2e scripts (`tests/test_stage1_to_stage2.py`, `hy3dpaint/tests/test_e2e_*.py`) need converted weights (HF `dgrauet/hunyuan3d-2.1-mlx`, override with `HUNYUAN3D_MLX_WEIGHTS_DIR`) and a real GPU — run manually, not in CI.
-- Parity vs PyTorch: `hy3dpaint/tests/compare_mlx_pytorch.py` (torch is a dev-only dep). Validated status lives in `hy3dpaint/tests/DEBUGGING_STATUS.md`.
+- Parity vs PyTorch (torch is a dev-only dep): `hy3dpaint/tests/compare_paint_pipeline_pytorch.py` runs the reference paint pipeline and the MLX one on the same inputs and noise; `hy3dpaint/tests/compare_mlx_pytorch.py` covers the plain UNet layer by layer. Validated status lives in `hy3dpaint/tests/DEBUGGING_STATUS.md`.
 - Root `conftest.py` falls back to the MLX CPU backend when Metal is unavailable (CI runners).

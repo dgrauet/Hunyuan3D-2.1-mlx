@@ -26,7 +26,7 @@ unified memory.
                           │     │  VAE.encode (×3, frozen),     │
                           │     │  posterior sample × 0.18215   │
                           │     │  → z_normal, z_pos (6, h, w, 4)│
-                          │     │  + raw position_maps (no VAE) │
+                          │     │  + fp16 position maps (no VAE)│
                           │     └──────────────┬────────────────┘
                           │                    │
                           │                    ▼
@@ -180,11 +180,11 @@ conv_in → (B*n_pbr*n_views, h, w, 320)
    │          │    if ref_features and _block_id:      │               │
    │          │      query_albedo = norm_hs[:,0,...]   │               │
    │          │      ref_ctx = ref_features[block_id]  │               │
-   │          │      Q,K shared, V per material:        │               │
-   │          │        albedo: attn_refview.to_v        │               │
-   │          │        mr: processor.to_v_mr            │               │
-   │          │      sdpa(Q, K, V_per_mat)             │               │
-   │          │      hidden += per-material output     │               │
+   │          │      RefAttnProcessor2_0: one sdpa over │               │
+   │          │        V = [to_v(ref), to_v_mr(ref)]    │               │
+   │          │        cut per head, then split:        │               │
+   │          │        1st half → to_out, 2nd → to_out_mr│              │
+   │          │      hidden += both outputs            │               │
    │          │                                        │               │
    │          │  ─ Step 3: MULTIVIEW-ATTN (RoPE 3D) ─  │               │
    │          │    if n_views > 1:                     │               │
@@ -365,9 +365,30 @@ Other PT-parity traps to watch for when porting:
   interpolation, **without antialiasing**; with `antialias=True` the
   tokens are off by 11% and the error was once blamed on the 224 px
   input.
-- **Per-material ref-attn V/out**: `attn_refview.processor.to_v_mr` /
-  `to_out_mr` exist in the checkpoint and are required for non-albedo
-  materials to get reference conditioning.
+- **Reference attention value layout**: `RefAttnProcessor2_0` does not
+  run one attention per material. It concatenates the values on the
+  channel axis, `[to_v(ref), to_v_mr(ref)]`, reshapes that to
+  `(heads, 2 * head_dim)` and splits the output in two. Head `h`
+  therefore gets the chunks `2h` and `2h + 1` of the concatenation: with 5
+  heads, `to_out` receives the albedo values of heads 0, 2, 4 and the mr
+  values of heads 1, 3, and `to_out_mr` the rest. The checkpoint was
+  trained with it. A per-material attention loads the same weights without
+  complaint and is 32% off on the noise prediction.
+- **Voxel indices are an fp16 computation with a side effect**:
+  `compute_discrete_voxel_indice` starts with `position = position.half()`,
+  which is the caller's tensor when it is already fp16 (the pipeline's
+  case), and then zeroes the background in place. The first, finest
+  resolution masks the background; the three coarser ones see it as valid
+  zeros and average it into the cells of the silhouette. The cell sums
+  accumulate in float32 and are rounded to fp16 (torch, CUDA and CPU);
+  MLX sums half arrays in half, which is off by several units over a
+  4,096 pixel cell. Computed "cleanly" in float32, 22% to 94% of the
+  indices of the object differ on `case_2`, depending on the level, and
+  the unconditional prediction of a two-view test is 9% off.
+- **Two GroupNorm epsilons in the UNet**: the resnets use the config's
+  `norm_eps` (1e-5), the `Transformer2DModel` norm is built with 1e-6.
+- **Output quantization**: `VaeImageProcessor` converts to float32 and
+  rounds to 8 bits. A plain `astype(uint8)` truncates.
 - **Diffusers `attention_head_dim`**: is a misnomer — it's the number
   of heads, not per-head dim. `head_dim = channels // attention_head_dim`.
 
@@ -406,10 +427,11 @@ Other PT-parity traps to watch for when porting:
 | Model loading + ref-feature extraction | `hy3dpaint/hunyuanpaintpbr_mlx/load_model.py` |
 | UNet construction | `hy3dpaint/hunyuanpaintpbr_mlx/unet/unet_mlx.py` |
 | BasicTransformerBlock + 6-step forward | `hy3dpaint/hunyuanpaintpbr_mlx/unet/blocks_mlx.py` |
-| Per-material V/out, RoPE, MDA processors | `hy3dpaint/hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
+| `RefAttnProcessor2_0`, RoPE, DINO projection | `hy3dpaint/hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
 | 3D voxel index computation | `hy3dpaint/hunyuanpaintpbr_mlx/unet/voxel_indices.py` |
 | VAE | `hy3dpaint/hunyuanpaintpbr_mlx/vae_mlx.py` |
 | DINOv2, its image processor, `Dino_v2MLX` wrapper | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
+| Reference pipeline vs MLX, same noise (manual) | `hy3dpaint/tests/compare_paint_pipeline_pytorch.py` |
 | UniPC scheduler (v_prediction) | `hy3dpaint/hunyuanpaintpbr_mlx/scheduler_mlx.py` |
 | Metal rasterizer + bake | `hy3dpaint/DifferentiableRenderer/mesh_render_mlx.py` |
 | Mesh load, OBJ/MTL writer, GLB conversion | `hy3dpaint/DifferentiableRenderer/mesh_utils_mlx.py` |

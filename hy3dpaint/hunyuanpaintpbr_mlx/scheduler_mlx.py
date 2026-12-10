@@ -12,7 +12,7 @@ thresholding, ``solver_p``, dynamic shifting) are left out; none of them is
 enabled by the reference config.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
 import mlx.core as mx
@@ -39,6 +39,13 @@ class SchedulerConfig:
     lower_order_final: bool = True
     disable_corrector: List[int] = field(default_factory=list)
     final_sigmas_type: str = "zero"
+
+
+@dataclass
+class SchedulerOutput:
+    """Output of ``UniPCMultistepSchedulerMLX.step``."""
+
+    prev_sample: mx.array
 
 
 def rescale_zero_terminal_snr(betas: np.ndarray) -> np.ndarray:
@@ -138,6 +145,11 @@ class UniPCMultistepSchedulerMLX:
         self.last_sample = None
         self._step_index = None
         self._begin_index = None
+
+    @classmethod
+    def from_config(cls, config: SchedulerConfig, **kwargs):
+        """A scheduler from another one's config, with ``kwargs`` overriding it (``ConfigMixin.from_config``)."""
+        return cls(replace(config, **kwargs))
 
     @property
     def step_index(self):
@@ -467,7 +479,7 @@ class UniPCMultistepSchedulerMLX:
         else:
             self._step_index = self._begin_index
 
-    def step(self, model_output: mx.array, timestep: int, sample: mx.array) -> mx.array:
+    def step(self, model_output: mx.array, timestep: int, sample: mx.array, return_dict: bool = True):
         """Predict the sample from the previous timestep by reversing the SDE.
 
         This function propagates the sample with the multistep UniPC.
@@ -476,9 +488,11 @@ class UniPCMultistepSchedulerMLX:
             model_output: The direct output from the learned diffusion model.
             timestep: The current discrete timestep in the diffusion chain.
             sample: A current instance of a sample created by the diffusion process.
+            return_dict: Return a ``SchedulerOutput`` instead of a tuple.
 
         Returns:
-            The sample at the previous timestep, in ``sample``'s dtype.
+            The sample at the previous timestep, in ``sample``'s dtype, as
+            ``SchedulerOutput.prev_sample`` or the first tuple element.
         """
         if self.num_inference_steps is None:
             raise ValueError(
@@ -529,7 +543,10 @@ class UniPCMultistepSchedulerMLX:
         # upon completion increase step index by one
         self._step_index += 1
 
-        return prev_sample
+        if not return_dict:
+            return (prev_sample,)
+
+        return SchedulerOutput(prev_sample=prev_sample)
 
     def scale_model_input(self, sample: mx.array, *args, **kwargs) -> mx.array:
         """Ensures interchangeability with schedulers that need to scale the denoising model input."""

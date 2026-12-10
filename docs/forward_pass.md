@@ -23,83 +23,68 @@ unified memory.
                           │           │              │
                           │           ▼              ▼
                           │     ┌───────────────────────────────┐
+                          │     │ HunyuanPaintPipelineMLX        │
+                          │     │ .__call__                      │
                           │     │  VAE.encode (×3, frozen),     │
                           │     │  posterior sample × 0.18215   │
-                          │     │  → z_normal, z_pos (6, h, w, 4)│
-                          │     │  + fp16 position maps (no VAE)│
+                          │     │  → ref_latents (1, 1, h, w, 4)│
+                          │     │    embeds_normal, embeds_      │
+                          │     │    position (1, 6, h, w, 4)   │
+                          │     │  + fp16 position_maps (no VAE)│
                           │     └──────────────┬────────────────┘
-                          │                    │
-                          │                    ▼
-                          │     ┌─────────────────────────────────┐
-                          │     │ calc_multires_voxel_idxs        │
-                          │     │ → {seq_len: voxel_indices,      │
-                          │     │              voxel_resolution}  │
-                          │     │ for each level [4096,1024,256,64]│
-                          │     └──────────────┬──────────────────┘
                           ▼                    │
                 ┌─────────────────────┐        │
                 │ DINOv2 (frozen),    │        │
                 │ 224 px crop, in the │        │
                 │ wrapper → (1,257,C) │        │
-                │ [0, 0, dino] →      │        │
-                │ ImageProjModel →    │        │
-                │ dino_proj (3,1028,C)│        │
                 └──────────┬──────────┘        │
                            │                   │
-                           │   ┌───────────────┘
-                           │   │
-                ┌──────────▼───▼──────────────────────────────┐
-                │ extract_reference_features (run ONCE)        │
-                │ → unet_dual (4-ch, vanilla SD2.1)            │
-                │   forward(ref_latent, t=0, text_ref)          │
-                │   capture_dict[block_id] = norm_pre_attn1   │
-                │ → ref_features dict (16 transformer blocks)  │
+                           ▼                   ▼
+                ┌──────────────────────────────────────────────┐
+                │ 3 guidance batches: [uncond, ref, full]       │
+                │  every condition repeated ×3                  │
+                │  ref_scale = [0, 1, 1]                        │
+                │  dino_hidden_states = [0, 0, dino]            │
+                │  prompt_embeds = learned tokens (3, 2, 77, C) │
+                │   (albedo, mr; negative = positive)           │
                 └──────────────┬───────────────────────────────┘
-                               │
-                       ┌───────┴───────┐
-                       │  LEARNED      │
-                       │  TEXT TOKENS  │
-                       │  (77, 1024)   │
-                       │  per material │
-                       │  + ref + neg  │
-                       └───────┬───────┘
                                │
                                ▼
 ┌───────────────────────────────────────────────────────────────────┐
-│           DENOISING LOOP (15 steps, UniPC, v_prediction)          │
+│  HunyuanPaintPipelineMLX.denoise (15 steps, UniPC, v_prediction)  │
 │                                                                   │
 │   latents ~ N(0,1) shape (n_pbr*n_views, h, w, 4) = (12, h, w, 4)│
+│   cache = {}                                                      │
 │                                                                   │
 │   for t in scheduler.timesteps:                                   │
-│     for chunk_view in chunks(n_views=6):                          │
+│     sample = latents repeated ×3 → (3, 2, 6, h, w, 4)            │
 │                                                                   │
-│       unet_in = concat(latents, z_normal, z_pos) → (12, h, w, 12)│
+│     ┌──── UNet2p5DConditionModelMLX (one call, 36 samples) ────┐  │
+│     │ sample = concat(sample, embeds_normal, embeds_position)  │  │
+│     │        → (36, h, w, 12)                                  │  │
+│     │ first call only, kept in cache:                          │  │
+│     │  position_voxel_indices = calc_multires_voxel_idxs(      │  │
+│     │     position_maps), levels [4096, 1024, 256, 64] tokens  │  │
+│     │  dino_hidden_states_proj = ImageProjModel([0, 0, dino])  │  │
+│     │     → (3, 1028, C)                                       │  │
+│     │  condition_embed_dict: unet_dual(ref_latents, t=0,       │  │
+│     │     learned_text_clip_ref), mode "w" → norm1 output of   │  │
+│     │     each of the 16 transformer blocks                    │  │
+│     │ noise_pred = unet(sample, t, text, mode "r", ...)        │  │
+│     └──────────────────────────────────────────────────────────┘  │
 │                                                                   │
-│       ┌─────────── 3 CFG passes (PT-faithful) ───────────┐        │
-│       │  pred_uncond = UNet(unet_in, text=NEG,            │        │
-│       │       dino_features=dino_proj[0]  (proj of zeros),│        │
-│       │       no ref_features)                            │        │
-│       │  pred_ref    = UNet(unet_in, text=POS,            │        │
-│       │       ref_features=ref_features,                  │        │
-│       │       dino_features=dino_proj[1]  (proj of zeros))│        │
-│       │  pred_full   = UNet(unet_in, text=POS,            │        │
-│       │       ref_features=ref_features,                  │        │
-│       │       dino_features=dino_proj[2],                 │        │
-│       │       position_voxel_indices=...)                  │        │
-│       └───────────────────────────────────────────────────┘        │
+│     uncond, ref, full = noise_pred.chunk(3)                       │
+│     view_scale = cam_mapping(azim); the reference pipeline        │
+│     passes no azimuths, so it is 1 for every view                 │
+│     guided = uncond + g · vs · (ref  - uncond)                    │
+│                     + g · vs · (full - ref)                       │
 │                                                                   │
-│       view_scale = cam_mapping(azim); the reference pipeline       │
-│       passes no azimuths, so it is 1 for every view               │
-│       guided = pred_uncond                                         │
-│                + g · vs · (pred_ref  - pred_uncond)               │
-│                + g · vs · (pred_full - pred_ref)                  │
-│                                                                   │
-│     latents = scheduler.step(noise_guided, t, latents)            │
+│     latents = scheduler.step(guided, t, latents)                  │
 └───────────────────────────────────────────────────────────────────┘
                                │
                                ▼
                 ┌────────────────────────────┐
-                │ VAE.decode (per view)       │
+                │ VAE.decode (12 images)      │
                 │ → albedo (6, 512, 512, 3)   │
                 │   mr     (6, 512, 512, 3)   │
                 └─────────────┬───────────────┘
@@ -149,7 +134,12 @@ unified memory.
                 └────────────────────────────────────────┘
 ```
 
-## UNet (per CFG pass) — internal data flow
+## UNet (one call per step) — internal data flow
+
+`B` is the number of guidance batches (3). The transformer blocks are
+`Basic2p5DTransformerBlock`s (`unet/modules_mlx.py`) wrapping the
+diffusers blocks; what they receive comes through
+`cross_attention_kwargs`.
 
 ```
 sample (B*n_pbr*n_views, h, w, 12)
@@ -162,44 +152,49 @@ conv_in → (B*n_pbr*n_views, h, w, 320)
    │  CrossAttnDownBlock2D × 3:                                        │
    │    for each ResNet+Transformer pair:                              │
    │      hidden = ResNet(hidden, temb)                                │
-   │      hidden = Transformer2DModel(hidden, text, **kwargs)          │
+   │      hidden = Transformer2DModel(hidden, text,                    │
+   │                                  cross_attention_kwargs)          │
    │        norm + proj_in                                              │
    │        for each transformer_block:                                │
-   │          ┌──────── BasicTransformerBlock ────────┐               │
+   │          ┌────── Basic2p5DTransformerBlock ──────┐               │
    │          │  norm_hs = norm1(hidden)               │               │
    │          │                                        │               │
-   │          │  ─ Step 1: SELF-ATTN (or MDA) ─        │               │
-   │          │    if MDA enabled (n_views > 0):       │               │
-   │          │      split albedo/MR by index          │               │
-   │          │      albedo: attn1(norm_hs[albedo])    │               │
+   │          │  ─ Step 1: SELF-ATTN (MDA) ─           │               │
+   │          │    SelfAttnProcessor2_0, on            │               │
+   │          │    (B, n_pbr, n_views, L, C):          │               │
+   │          │      albedo: attn1.{to_q,k,v,out}      │               │
    │          │      mr: attn1.processor.{q,k,v,out}_mr│               │
-   │          │    else: attn_out = attn1(norm_hs)     │               │
    │          │    hidden += attn_out                  │               │
    │          │                                        │               │
    │          │  ─ Step 2: REFERENCE-ATTN ─            │               │
-   │          │    if ref_features and _block_id:      │               │
-   │          │      query_albedo = norm_hs[:,0,...]   │               │
-   │          │      ref_ctx = ref_features[block_id]  │               │
+   │          │    mode "w" (unet_dual): store norm_hs │               │
+   │          │      in condition_embed_dict[layer]    │               │
+   │          │    mode "r":                           │               │
+   │          │      query = albedo half of norm_hs    │               │
+   │          │      ref_ctx = condition_embed_dict[   │               │
+   │          │                  layer_name]           │               │
    │          │      RefAttnProcessor2_0: one sdpa over │               │
    │          │        V = [to_v(ref), to_v_mr(ref)]    │               │
    │          │        cut per head, then split:        │               │
    │          │        1st half → to_out, 2nd → to_out_mr│              │
-   │          │      hidden += both outputs            │               │
+   │          │      hidden += ref_scale · both outputs│               │
+   │          │        (ref_scale 0 for the uncond batch)│              │
    │          │                                        │               │
    │          │  ─ Step 3: MULTIVIEW-ATTN (RoPE 3D) ─  │               │
-   │          │    if n_views > 1:                     │               │
+   │          │    if num_in_batch > 1:                │               │
    │          │      mv_input = norm_hs.reshape(B*n_pbr, n_views*L, C) │
+   │          │      PoseRoPEAttnProcessor2_0:         │               │
    │          │      Q,K = rotate(Q,K, voxel_indices, voxel_res)       │
    │          │      mv_out = sdpa(Q, K, V) (flash-style)              │
-   │          │      hidden += mv_out                  │               │
+   │          │      hidden += mva_scale · mv_out      │               │
    │          │                                        │               │
    │          │  ─ Step 4: CROSS-ATTN (text) ─         │               │
-   │          │    hidden += attn2(norm2(hidden), text)│               │
+   │          │    norm2_hs = norm2(hidden)            │               │
+   │          │    hidden += attn2(norm2_hs, text)     │               │
    │          │                                        │               │
    │          │  ─ Step 5: DINO CROSS-ATTN ─            │               │
-   │          │    if dino_features:                    │               │
-   │          │      hidden += attn_dino(norm_dino(h),  │               │
-   │          │                          dino_features) │               │
+   │          │    hidden += attn_dino(norm2_hs,        │               │
+   │          │                dino_hidden_states)     │               │
    │          │                                        │               │
    │          │  ─ Step 6: FFN ─                        │               │
    │          │    hidden += ff(norm3(hidden))         │               │
@@ -341,8 +336,9 @@ Other PT-parity traps to watch for when porting:
   code multiplies the *sample* of the posterior by `scaling_factor`
   (`encode_images`) and divides the latents by it before decoding, once
   each.
-- **Two random streams**: the initial latents come from the seed passed
-  to `generate_multiview_pbr` (the reference's `generator`); the three
+- **Two random streams**: the initial latents come from the `generator`
+  passed to the pipeline (a PRNG key, `mx.random.key(0)` in the wrapper);
+  the three
   posterior samples come from the global `mx.random` stream, which the
   wrapper seeds (`seed_everything(0)`), in the reference order:
   reference image, normal maps, position maps.
@@ -352,13 +348,24 @@ Other PT-parity traps to watch for when porting:
 - **Dual-stream reference UNet**: the checkpoint ships BOTH a main
   `unet.*` (2.5D) AND a vanilla `unet_dual.*` (plain SD 2.1) for
   reference feature extraction. Must load both.
-- **3-pass CFG DINO/ref routing**: uncond has no ref; ref has ref only;
-  full has ref and DINO. "No DINO" means *zero DINO states*, set before
+- **Guidance batches, DINO/ref routing**: the three predictions come
+  from one UNet call on a batch of three, `[uncond, ref, full]`. uncond
+  has no ref; ref has ref only; full has ref and DINO. "No ref" is
+  `ref_scale = 0`: the reference attention runs and its output is
+  multiplied by 0. "No DINO" means *zero DINO states*, set before
   the projection (`pipeline.py:307-312`): uncond and ref still run
   `attn_dino`, over `ImageProjModel(0)`, which is not zero (bias +
-  LayerNorm). Skipping the attention in those passes is a different
+  LayerNorm). Skipping the attention in those batches is a different
   model. Passing DINO to both ref AND full collapses the `full - ref`
   guidance term.
+- **Checkpoint names vs module names**: the converted
+  `paint_unet.safetensors` flattens the wrapped block
+  (`transformer_blocks.0.attn1...` for
+  `transformer_blocks.0.transformer.attn1...`) and the output projections
+  (`to_out.weight` for `to_out.0.weight`).
+  `UNet2p5DConditionModelMLX.from_pretrained` renames the keys and loads
+  with `strict=True`: a parameter the checkpoint does not cover is an
+  error, not a silently random layer.
 - **DINOv2**: the reference wrapper feeds it the `AutoImageProcessor`
   output: shortest edge to 256 (PIL bicubic), 224 px center crop, hence
   257 tokens. The position embeddings are resized with plain bicubic
@@ -407,10 +414,10 @@ Other PT-parity traps to watch for when porting:
 | Voxel idx | level 3 | (1, 6×64, 3), vox_res=64 | for L=64 |
 | DINOv2 | dino_hidden_states | (1, 257, 1536) | 224 px crop, from `Dino_v2MLX` in the wrapper |
 | DINOv2 | dino_proj | (3, 1028, 1024) | ImageProjModel of [0, 0, dino]: 4 tokens per DINO token |
-| Ref features | per block | dict[16 blocks] → (1, 4096, C) at L0 | from unet_dual |
+| Ref features | per block | dict[16 blocks] → (3, 4096, C) at L0 | from unet_dual, one row per guidance batch |
 | Latent init | latents | (12, 64, 64, 4) | n_pbr × n_views |
-| UNet input | unet_in | (12, 64, 64, 12) | latent + z_normal + z_pos |
-| UNet output | noise_pred | (12, 64, 64, 4) | per-view, per-material |
+| UNet input | sample | (36, 64, 64, 12) | 3 guidance batches × (latent + z_normal + z_pos) |
+| UNet output | noise_pred | (36, 64, 64, 4) | per batch, material and view |
 | Decoded | albedo[i] | (512, 512, 3) | uint8 RGB |
 | Super-res | albedo[i] | (2048, 2048, 3) | RealESRGAN x4 |
 | Bake atlas | albedo atlas | (4096, 4096, 3) | float [0,1] |
@@ -423,14 +430,15 @@ Other PT-parity traps to watch for when porting:
 | Pipeline orchestration | `hy3dpaint/textureGenPipeline_mlx.py` |
 | View selection, bake and inpaint steps | `hy3dpaint/utils/pipeline_utils_mlx.py` |
 | Multiview diffusion wrapper (sizes, steps, guidance, seed) | `hy3dpaint/utils/multiview_utils_mlx.py` |
-| Inference loop, CFG, voxel calc | `hy3dpaint/hunyuanpaintpbr_mlx/inference.py` |
-| Model loading + ref-feature extraction | `hy3dpaint/hunyuanpaintpbr_mlx/load_model.py` |
-| UNet construction | `hy3dpaint/hunyuanpaintpbr_mlx/unet/unet_mlx.py` |
-| BasicTransformerBlock + 6-step forward | `hy3dpaint/hunyuanpaintpbr_mlx/unet/blocks_mlx.py` |
-| `RefAttnProcessor2_0`, RoPE, DINO projection | `hy3dpaint/hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
-| 3D voxel index computation | `hy3dpaint/hunyuanpaintpbr_mlx/unet/voxel_indices.py` |
+| `HunyuanPaintPipelineMLX`: conditioning, guidance, denoising loop, decode (port of `hunyuanpaintpbr/pipeline.py`) | `hy3dpaint/hunyuanpaintpbr_mlx/pipeline_mlx.py` |
+| What the pipeline inherits from diffusers (`StableDiffusionPipeline` methods, `VaeImageProcessor`) | `hy3dpaint/hunyuanpaintpbr_mlx/diffusers_mlx.py` |
+| `UNet2p5DConditionModelMLX`, `Basic2p5DTransformerBlock` + 6-step forward, `ImageProjModel`, `Dino_v2MLX`, voxel indices, weight loading (port of `unet/modules.py`) | `hy3dpaint/hunyuanpaintpbr_mlx/unet/modules_mlx.py` |
+| `SelfAttnProcessor2_0`, `RefAttnProcessor2_0`, `PoseRoPEAttnProcessor2_0`, RoPE (port of `unet/attn_processor.py`) | `hy3dpaint/hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
+| Plain SD 2.1 UNet (diffusers `UNet2DConditionModel`) | `hy3dpaint/hunyuanpaintpbr_mlx/unet/unet_mlx.py` |
+| Its blocks: `Attention`, `BasicTransformerBlock`, resnets | `hy3dpaint/hunyuanpaintpbr_mlx/unet/blocks_mlx.py` |
 | VAE | `hy3dpaint/hunyuanpaintpbr_mlx/vae_mlx.py` |
-| DINOv2, its image processor, `Dino_v2MLX` wrapper | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
+| DINOv2 and its image processor | `hy3dpaint/hunyuanpaintpbr_mlx/dino_mlx.py` |
+| Reference and MLX files have the same classes, methods and signatures | `hy3dpaint/tests/test_paint_pipeline_mirrors_reference.py` |
 | Reference pipeline vs MLX, same noise (manual) | `hy3dpaint/tests/compare_paint_pipeline_pytorch.py` |
 | UniPC scheduler (v_prediction) | `hy3dpaint/hunyuanpaintpbr_mlx/scheduler_mlx.py` |
 | Metal rasterizer + bake | `hy3dpaint/DifferentiableRenderer/mesh_render_mlx.py` |

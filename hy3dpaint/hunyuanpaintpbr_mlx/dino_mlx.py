@@ -3,9 +3,9 @@
 Extracts patch embeddings for conditioning the diffusion model.
 Architecture: ViT-giant (1536-dim, 40 heads, 40 layers, patch_size=14).
 
-``Dino_v2MLX`` ports the ``Dino_v2`` wrapper of
-``hunyuanpaintpbr/unet/modules.py``: the image processor of
-``facebook/dinov2-giant`` followed by the model.
+``DINOv2MLX`` is the model and ``dino_processor`` the image processor of
+``facebook/dinov2-giant``. ``Dino_v2MLX`` (``unet/modules_mlx.py``, like the
+reference's ``Dino_v2``) chains the two.
 """
 
 import math
@@ -306,50 +306,3 @@ def dino_processor(images: Union[Image.Image, List[Image.Image]]) -> np.ndarray:
         all_images.append(image)
 
     return np.stack(all_images, axis=0)
-
-
-class Dino_v2MLX(nn.Module):
-
-    """Wrapper for DINOv2 vision transformer (frozen weights).
-
-    Provides feature extraction for reference images.
-
-    Args:
-        dino_v2_path: Path to the converted DINOv2 weights (.safetensors).
-    """
-
-    def __init__(self, dino_v2_path):
-        super().__init__()
-        self.dino_processor = dino_processor
-        self.dino_v2 = DINOv2MLX()
-        self.dino_v2.load_weights(list(mx.load(str(dino_v2_path)).items()))
-
-        self.dino_v2.eval()
-
-    def __call__(self, images):
-
-        """Processes input images through DINOv2 ViT.
-
-        Handles PIL image lists. Extracts patch embeddings and flattens
-        spatial dimensions.
-
-        Returns:
-            mx.array: Feature vectors [B, N*(num_patches), feature_dim]
-        """
-
-        if isinstance(images, (mx.array, np.ndarray)):
-            # MLX: the tensor branch of the reference (B, N, C, H, W, used
-            # in training) is not ported.
-            raise NotImplementedError("Dino_v2MLX takes PIL images")
-        else:
-            batch_size = 1
-            dino_proceesed_images = self.dino_processor(images=images)
-            dino_proceesed_images = mx.array(dino_proceesed_images)
-        dino_param = self.dino_v2.pos_embed
-        dino_proceesed_images = dino_proceesed_images.astype(dino_param.dtype)
-        dino_hidden_states = self.dino_v2(dino_proceesed_images)
-        dino_hidden_states = dino_hidden_states.astype(dino_param.dtype).reshape(
-            batch_size, -1, dino_hidden_states.shape[-1]
-        )
-
-        return dino_hidden_states

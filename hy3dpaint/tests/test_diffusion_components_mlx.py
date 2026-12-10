@@ -1,4 +1,8 @@
-"""Tests for MLX diffusion model components (Phase 1 + Phase 2)."""
+"""Tests for the rotary embedding, the DINO projection and the UniPC scheduler.
+
+The attention processors and the 2.5D transformer block are covered in
+``test_unet_2p5d_mlx.py``.
+"""
 
 import sys
 import os
@@ -9,17 +13,11 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from hunyuanpaintpbr_mlx.unet.attn_processor_mlx import (
-    ImageProjModel,
-    PoseRoPEAttnProcessor,
-    RotaryEmbedding,
-    SelfAttnProcessor,
-    reshape_for_attention,
-    reshape_from_attention,
-    scaled_dot_product_attention,
-)
+from hunyuanpaintpbr_mlx.unet.attn_processor_mlx import RotaryEmbedding
+from hunyuanpaintpbr_mlx.unet.modules_mlx import ImageProjModel
 from hunyuanpaintpbr_mlx.scheduler_mlx import (
     SchedulerConfig,
+    SchedulerOutput,
     UniPCMultistepSchedulerMLX,
 )
 
@@ -50,11 +48,33 @@ class TestRotaryEmbedding:
         assert sin.shape == (2, 100, 96)
 
     def test_apply_rotary_preserves_shape(self):
-        x = mx.random.normal((2, 8, 64, 96))
-        pos = mx.arange(64)
-        cos, sin = RotaryEmbedding.get_1d_rotary_pos_embed(96, pos)
+        x = mx.random.normal((2, 8, 64, 96))  # batch, heads, tokens, head_dim
+        position = mx.zeros((2, 64, 3), dtype=mx.int32)
+        cos, sin = RotaryEmbedding.get_3d_rotary_pos_embed(position, 96, 128)  # batch, tokens, head_dim
         result = RotaryEmbedding.apply_rotary_emb(x, (cos, sin))
         assert result.shape == x.shape
+
+    def test_apply_rotary_keeps_the_dtype_and_the_norm(self):
+        """A rotation of each pair of channels, computed in float32 and cast back."""
+        x = mx.random.normal((2, 4, 16, 16)).astype(mx.float16)
+        position = mx.array(np.random.default_rng(0).integers(0, 32, (2, 16, 3)).astype(np.int32))
+        cos, sin = RotaryEmbedding.get_3d_rotary_pos_embed(position, 16, 32)
+        assert cos.dtype == sin.dtype == mx.float32
+        result = RotaryEmbedding.apply_rotary_emb(x, (cos, sin))
+        assert result.dtype == mx.float16
+        pairs = lambda a: np.array(a.astype(mx.float32)).reshape(2, 4, 16, 8, 2)  # noqa: E731
+        np.testing.assert_allclose(
+            np.linalg.norm(pairs(result), axis=-1), np.linalg.norm(pairs(x), axis=-1), atol=5e-3
+        )
+
+    def test_3d_embedding_is_a_lookup_per_axis(self):
+        """x and y share a table of 3/8 of the channels each, z has the last 2/8."""
+        position = mx.array([[[3, 5, 7], [5, 3, 7]]], dtype=mx.int32)
+        cos, _ = RotaryEmbedding.get_3d_rotary_pos_embed(position, 16, 32)
+        cos = np.array(cos)[0]
+        assert np.allclose(cos[0, :6], cos[1, 6:12]) and np.allclose(cos[0, 6:12], cos[1, :6])
+        assert np.allclose(cos[0, 12:], cos[1, 12:])
+        assert not np.allclose(cos[0, :6], cos[0, 6:12])
 
 
 # ---------------------------------------------------------------------------
@@ -86,73 +106,6 @@ class TestImageProjModel:
 
 
 # ---------------------------------------------------------------------------
-# Attention utilities
-# ---------------------------------------------------------------------------
-
-class TestAttentionUtils:
-    def test_reshape_roundtrip(self):
-        x = mx.random.normal((2, 64, 768))
-        reshaped = reshape_for_attention(x, 8)
-        assert reshaped.shape == (2, 8, 64, 96)  # 768/8 = 96
-        back = reshape_from_attention(reshaped)
-        assert back.shape == (2, 64, 768)
-        mx.synchronize()
-        np.testing.assert_allclose(np.array(back), np.array(x), atol=1e-5)
-
-    def test_sdpa_shape(self):
-        q = mx.random.normal((2, 8, 64, 96))
-        k = mx.random.normal((2, 8, 32, 96))
-        v = mx.random.normal((2, 8, 32, 96))
-        out = scaled_dot_product_attention(q, k, v)
-        mx.synchronize()
-        assert out.shape == (2, 8, 64, 96)
-
-    def test_sdpa_self_attention(self):
-        q = mx.random.normal((1, 1, 4, 8))
-        out = scaled_dot_product_attention(q, q, q)
-        mx.synchronize()
-        assert out.shape == (1, 1, 4, 8)
-
-
-# ---------------------------------------------------------------------------
-# Attention Processors
-# ---------------------------------------------------------------------------
-
-class TestSelfAttnProcessor:
-    def test_output_shape(self):
-        import mlx.nn as nn
-        proc = SelfAttnProcessor(query_dim=768, num_heads=8, pbr_settings=("albedo", "mr"))
-        to_q = nn.Linear(768, 768)
-        to_k = nn.Linear(768, 768)
-        to_v = nn.Linear(768, 768)
-        to_out = nn.Linear(768, 768)
-        hs = mx.random.normal((1, 2, 6, 64, 768))
-        out = proc(hs, to_q, to_k, to_v, to_out, n_views=6)
-        mx.synchronize()
-        assert out.shape == (1, 2, 6, 64, 768)
-
-
-class TestPoseRoPEAttnProcessor:
-    def test_output_shape(self):
-        proc = PoseRoPEAttnProcessor(query_dim=768, num_heads=8)
-        hs = mx.random.normal((2, 384, 768))  # 2 materials, 6*64=384 tokens
-        out = proc(hs)
-        mx.synchronize()
-        assert out.shape == (2, 384, 768)
-
-    def test_with_rope(self):
-        proc = PoseRoPEAttnProcessor(query_dim=768, num_heads=8)
-        hs = mx.random.normal((2, 384, 768))
-        pos_idx = {
-            "voxel_indices": mx.zeros((2, 384, 3), dtype=mx.int32),
-            "voxel_resolution": 128,
-        }
-        out = proc(hs, position_indices=pos_idx)
-        mx.synchronize()
-        assert out.shape == (2, 384, 768)
-
-
-# ---------------------------------------------------------------------------
 # Scheduler
 # ---------------------------------------------------------------------------
 
@@ -170,8 +123,29 @@ class TestUniPCScheduler:
         noise_pred = mx.random.normal((4, 4, 64, 64))
         t = sched.timesteps[0]
         result = sched.step(noise_pred, t, sample)
-        mx.synchronize()
-        assert result.shape == (4, 4, 64, 64)
+        assert isinstance(result, SchedulerOutput)
+        assert result.prev_sample.shape == (4, 4, 64, 64)
+
+    def test_step_returns_a_tuple_without_return_dict(self):
+        """What the pipeline asks for: ``step(..., return_dict=False)[0]``."""
+        outs = []
+        for return_dict in (True, False):
+            sched = UniPCMultistepSchedulerMLX()
+            sched.set_timesteps(15)
+            mx.random.seed(0)
+            sample = mx.random.normal((1, 8, 8, 4))
+            noise_pred = mx.random.normal((1, 8, 8, 4))
+            outs.append(sched.step(noise_pred, sched.timesteps[0], sample, return_dict=return_dict))
+        assert isinstance(outs[1], tuple) and len(outs[1]) == 1
+        assert mx.array_equal(outs[0].prev_sample, outs[1][0]).item()
+
+    def test_from_config_overrides_and_keeps_the_rest(self):
+        """``UniPCMultistepScheduler.from_config(config, timestep_spacing="trailing")`` in the wrapper."""
+        base = UniPCMultistepSchedulerMLX(SchedulerConfig(timestep_spacing="linspace", solver_order=3))
+        sched = UniPCMultistepSchedulerMLX.from_config(base.config, timestep_spacing="trailing")
+        assert sched.config.timestep_spacing == "trailing" and sched.config.solver_order == 3
+        assert base.config.timestep_spacing == "linspace"
+        assert sched.config.prediction_type == "v_prediction"
 
     def test_multi_step_denoising(self):
         sched = UniPCMultistepSchedulerMLX()
@@ -179,7 +153,7 @@ class TestUniPCScheduler:
         sample = mx.random.normal((1, 4, 8, 8))
         for t in sched.timesteps:
             noise = mx.random.normal(sample.shape)
-            sample = sched.step(noise, int(t), sample)
+            sample = sched.step(noise, int(t), sample).prev_sample
         mx.synchronize()
         assert sample.shape == (1, 4, 8, 8)
         # After denoising, values should be finite
@@ -204,7 +178,7 @@ class TestUniPCScheduler:
         sched.set_timesteps(1)
         sample = mx.random.normal((1, 4, 8, 8))
         v_pred = mx.random.normal((1, 4, 8, 8))
-        out = sched.step(v_pred, int(sched.timesteps[0]), sample)
+        out = sched.step(v_pred, int(sched.timesteps[0]), sample).prev_sample
 
         sigma = float(sched.sigmas[0])
         alpha_t = 1.0 / (sigma**2 + 1.0) ** 0.5
@@ -226,7 +200,7 @@ class TestUniPCScheduler:
                 np.random.default_rng(seed).standard_normal((1, 4, 8, 8)).astype(np.float32)
             )
             sched.step(v_first, int(sched.timesteps[0]), sample)
-            outs.append(np.array(sched.step(v_now, int(sched.timesteps[1]), sample)))
+            outs.append(np.array(sched.step(v_now, int(sched.timesteps[1]), sample).prev_sample))
         assert np.abs(outs[0] - outs[1]).max() > 1e-3
 
     def test_step_keeps_fp16(self):
@@ -236,7 +210,7 @@ class TestUniPCScheduler:
         sample = mx.random.normal((1, 4, 8, 8)).astype(mx.float16)
         for t in sched.timesteps:
             v_pred = mx.random.normal((1, 4, 8, 8)).astype(mx.float16)
-            sample = sched.step(v_pred, int(t), sample)
+            sample = sched.step(v_pred, t, sample, return_dict=False)[0]
             assert sample.dtype == mx.float16
         assert not mx.isnan(sample).any().item()
 
@@ -282,7 +256,7 @@ class TestUniPCScheduler:
             x0_hat = np.tanh(alpha_t * x / sigma_t**2)
             v_pred = ((alpha_t * x - x0_hat) / sigma_t).astype(np.float32)
             sample_pt = reference.step(torch.from_numpy(v_pred), t, sample_pt).prev_sample
-            sample_mx = sched.step(mx.array(v_pred), int(t), sample_mx)
+            sample_mx = sched.step(mx.array(v_pred), int(t), sample_mx).prev_sample
             np.testing.assert_allclose(
                 np.array(sample_mx), sample_pt.numpy(), rtol=0, atol=2e-5
             )

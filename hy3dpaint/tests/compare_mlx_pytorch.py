@@ -198,9 +198,12 @@ def load_pt_unet():
 def load_mlx_unet_for_comparison():
     """Create MLX UNet at in_channels=12 and load ONLY stock-UNet weights.
 
-    We do NOT call _enhance_unet here so that the MLX model matches the
-    plain diffusers UNet2DConditionModel topology (no 2.5D modules).
+    The UNet is not wrapped in UNet2p5DConditionModelMLX, so that the MLX
+    model matches the plain diffusers UNet2DConditionModel topology (no
+    2.5D modules).
     """
+    import re
+
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from hunyuanpaintpbr_mlx.unet.unet_mlx import UNet2DConditionModelMLX
@@ -217,10 +220,13 @@ def load_mlx_unet_for_comparison():
     stripped = {}
     for k, v in unet_w.items():
         if k.startswith("unet."):
-            stripped[k[5:]] = v
+            # The checkpoint names the output projection of an attention
+            # without its index in [Linear, Dropout].
+            stripped[re.sub(r"\.to_out\.(weight|bias)$", r".to_out.0.\1", k[5:])] = v
 
     model_keys = set(k for k, _ in tree_flatten(unet_mlx.parameters()))
     matched = [(k, v) for k, v in stripped.items() if k in model_keys]
+    assert len(matched) == len(model_keys), "the checkpoint does not cover the plain UNet"
     unet_mlx.load_weights(matched)
 
     # cast to fp32 for fair comparison

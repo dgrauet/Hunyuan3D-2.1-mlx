@@ -19,10 +19,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from hunyuanpaintpbr_mlx.dino_mlx import (  # noqa: E402
     DINOv2MLX,
-    Dino_v2MLX,
     _bicubic_weights,
     dino_processor,
 )
+from hunyuanpaintpbr_mlx.unet.modules_mlx import Dino_v2MLX  # noqa: E402
 
 
 def _image(width, height, seed=0, mode="RGB"):
@@ -268,13 +268,13 @@ class TestDinoV2Wrapper:
             wrapper(mx.zeros((1, 1, 3, 224, 224)))
 
     def test_init_loads_the_weights_file(self, tmp_path, monkeypatch):
-        from hunyuanpaintpbr_mlx import dino_mlx
+        from hunyuanpaintpbr_mlx.unet import modules_mlx
 
         small = DINOv2MLX(**SMALL)
         small.pos_embed = mx.random.normal(small.pos_embed.shape)
         path = str(tmp_path / "paint_dino.safetensors")
         small.save_weights(path)
-        monkeypatch.setattr(dino_mlx, "DINOv2MLX", lambda: DINOv2MLX(**SMALL))
+        monkeypatch.setattr(modules_mlx, "DINOv2MLX", lambda: DINOv2MLX(**SMALL))
         loaded = Dino_v2MLX(path)
         assert mx.array_equal(loaded.dino_v2.pos_embed, small.pos_embed).item()
         assert loaded.dino_processor is dino_processor

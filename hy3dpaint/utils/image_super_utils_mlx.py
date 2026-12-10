@@ -190,16 +190,15 @@ class RRDBNetMLX(nn.Module):
         return x
 
 
-def _resolve_ckpt_path(config) -> str:
-    """MLX: locate the converted RealESRGAN weights.
+def resolve_ckpt_path(ckpt_path: str, config) -> str:
+    """MLX: locate a converted weights file of the paint pipeline.
 
-    The reference reads a local ``.pth`` at ``config.realesrgan_ckpt_path``.
-    The converted file ships with the paint weights, so a name that is not
-    an existing path is looked up in ``HUNYUAN3D_MLX_WEIGHTS_DIR``, then in
-    ``config.multiview_pretrained_path`` (a local directory or a HuggingFace
-    repository).
+    The reference reads RealESRGAN from a local ``.pth`` and DINOv2 from its
+    own HuggingFace repository. The converted files ship with the paint
+    weights, so a name that is not an existing path is looked up in
+    ``HUNYUAN3D_MLX_WEIGHTS_DIR``, then in ``config.multiview_pretrained_path``
+    (a local directory or a HuggingFace repository).
     """
-    ckpt_path = config.realesrgan_ckpt_path
     if os.path.exists(ckpt_path):
         return ckpt_path
     source = os.environ.get("HUNYUAN3D_MLX_WEIGHTS_DIR") or config.multiview_pretrained_path
@@ -227,7 +226,7 @@ class imageSuperNetMLX:
             num_grow_ch=32,
             scale=4,
         )
-        weights_path = _resolve_ckpt_path(config)
+        weights_path = resolve_ckpt_path(config.realesrgan_ckpt_path, config)
         if weights_path.endswith(".npz"):
             weights = dict(mx.load(weights_path))
         elif weights_path.endswith(".safetensors"):

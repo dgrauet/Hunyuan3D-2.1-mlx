@@ -186,29 +186,29 @@ class TestWeightLoading:
 
 
 class TestResolveCkptPath:
-    """Where the wrapper looks for ``config.realesrgan_ckpt_path`` (no weights needed)."""
+    """Where the wrappers look for a converted weights file (no weights needed)."""
 
     def _config(self, ckpt, source="some/repo"):
         return SimpleNamespace(realesrgan_ckpt_path=ckpt, multiview_pretrained_path=source)
 
     def test_an_existing_path_is_used_as_given(self, tmp_path, monkeypatch):
-        from utils.image_super_utils_mlx import _resolve_ckpt_path
+        from utils.image_super_utils_mlx import resolve_ckpt_path
 
         monkeypatch.setenv("HUNYUAN3D_MLX_WEIGHTS_DIR", str(tmp_path / "elsewhere"))
         ckpt = tmp_path / "weights.safetensors"
         ckpt.write_bytes(b"")
-        assert _resolve_ckpt_path(self._config(str(ckpt))) == str(ckpt)
+        assert resolve_ckpt_path(str(ckpt), self._config(str(ckpt))) == str(ckpt)
 
     def test_a_file_name_is_looked_up_in_the_weights_directory(self, tmp_path, monkeypatch):
-        from utils.image_super_utils_mlx import _resolve_ckpt_path
+        from utils.image_super_utils_mlx import resolve_ckpt_path
 
         monkeypatch.delenv("HUNYUAN3D_MLX_WEIGHTS_DIR", raising=False)
         config = self._config("realesrgan_x4plus.safetensors", source=str(tmp_path))
-        assert _resolve_ckpt_path(config) == str(tmp_path / "realesrgan_x4plus.safetensors")
+        assert resolve_ckpt_path(config.realesrgan_ckpt_path, config) == str(tmp_path / "realesrgan_x4plus.safetensors")
 
     def test_the_environment_variable_overrides_the_source(self, tmp_path, monkeypatch):
-        from utils.image_super_utils_mlx import _resolve_ckpt_path
+        from utils.image_super_utils_mlx import resolve_ckpt_path
 
         monkeypatch.setenv("HUNYUAN3D_MLX_WEIGHTS_DIR", str(tmp_path))
         config = self._config("realesrgan_x4plus.safetensors")
-        assert _resolve_ckpt_path(config) == str(tmp_path / "realesrgan_x4plus.safetensors")
+        assert resolve_ckpt_path(config.realesrgan_ckpt_path, config) == str(tmp_path / "realesrgan_x4plus.safetensors")

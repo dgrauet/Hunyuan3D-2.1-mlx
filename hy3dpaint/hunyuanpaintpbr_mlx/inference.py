@@ -8,76 +8,39 @@ Reproduces the PyTorch pipeline's denoising loop:
 - View-dependent guidance scaling
 """
 
-import math
 from typing import Dict, List, Optional
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 from PIL import Image
 
-from .dino_mlx import preprocess_for_dino
 from .load_model import HunyuanPaintModelMLX, extract_reference_features
 
 
-def _compute_dino_features_hf(model, ref_u8: np.ndarray) -> mx.array:
-    """Run HF DINOv2-giant once on the reference image.
+def encode_images(model: HunyuanPaintModelMLX, images: mx.array) -> mx.array:
 
-    Uses fp16 on CPU (1.2GB vs 4.4GB fp32) to avoid OOM with the paint
-    UNet + dual UNet + VAE + super-res all resident. Frees the model
-    after feature extraction.
+    """Encodes multiview image batches into latent space.
 
-    Falls back to pure MLX DINO if HF transformers isn't available.
-    """
-    try:
-        import torch
-        import gc as _gc
-        from transformers import AutoImageProcessor, AutoModel
-        from PIL import Image as PILImage
-    except Exception:
-        from .dino_mlx import preprocess_for_dino
-        return model.dino(preprocess_for_dino(ref_u8))
-
-    proc = AutoImageProcessor.from_pretrained("facebook/dinov2-giant")
-    pt_dino = AutoModel.from_pretrained(
-        "facebook/dinov2-giant", torch_dtype=torch.float16,
-    )
-    for p in pt_dino.parameters():
-        p.requires_grad_(False)
-    pt_in = proc(images=PILImage.fromarray(ref_u8), return_tensors="pt")
-    with torch.no_grad():
-        pt_feat = pt_dino(pt_in.pixel_values.half())[0]
-    out = mx.array(pt_feat.float().numpy())
-    del proc, pt_dino, pt_in, pt_feat
-    _gc.collect()
-    return out
-
-
-def _pool_dino_tokens(dino_feat: mx.array, grid: int = 16) -> mx.array:
-    """Pool the DINO patch grid down to ``grid`` x ``grid`` tokens.
+    Port of ``HunyuanPaintPipeline.encode_images``: the latents are a
+    sample of the VAE posterior, not its mean.
 
     Args:
-        dino_feat: (1, 1 + G*G, D) CLS token followed by a G x G patch grid.
-        grid: Target grid side.
+        images: Input images [B, N_views, H, W, C] in [0, 1]
 
     Returns:
-        (1, 1 + grid*grid, D) in ``dino_feat``'s dtype, or ``dino_feat``
-        itself when its patch grid is not a square larger than ``grid``.
+        mx.array: Latent representations [B, N_views, H_latent, W_latent, C]
     """
-    n_patches = dino_feat.shape[1] - 1
-    g_old = int(round(math.sqrt(n_patches)))
-    if g_old * g_old != n_patches or g_old <= grid:
-        return dino_feat
 
-    cls = dino_feat[:, :1, :]
-    patch = dino_feat[:, 1:, :].reshape(1, g_old, g_old, -1)
-    # Downsample via bilinear interpolation. nn.Upsample(mode="linear")
-    # returns fp32 whatever the input dtype; cast back, otherwise the fp32
-    # DINO context upcasts attn_dino's output and with it every transformer
-    # block of the "full" CFG pass (one UNet forward out of three).
-    up = nn.Upsample(scale_factor=(grid / g_old, grid / g_old), mode="linear")
-    patch_d = up(patch).astype(dino_feat.dtype).reshape(1, grid * grid, -1)
-    return mx.concatenate([cls, patch_d], axis=1)
+    B = images.shape[0]
+    images = images.reshape(-1, *images.shape[2:])
+
+    dtype = model.vae.quant_conv.weight.dtype
+    images = (images - 0.5) * 2.0
+    posterior = model.vae.encode(images.astype(dtype)).latent_dist
+    latents = posterior.sample() * model.vae.scaling_factor
+
+    latents = latents.reshape(B, -1, *latents.shape[1:])
+    return latents
 
 
 def _cam_mapping(azim: float) -> float:
@@ -96,6 +59,7 @@ def generate_multiview_pbr(
     normal_maps: List[np.ndarray],
     position_maps: List[np.ndarray],
     reference_image: np.ndarray,
+    dino_hidden_states: mx.array,
     camera_azims: Optional[List[float]] = None,
     num_inference_steps: int = 15,
     guidance_scale: float = 3.0,
@@ -109,21 +73,23 @@ def generate_multiview_pbr(
         normal_maps: List of N (H, W, 3) float32 normal renders in [0, 1].
         position_maps: List of N (H, W, 3) float32 position renders in [0, 1].
         reference_image: (H, W, 3) uint8 or float32 reference image.
+        dino_hidden_states: (1, L, 1536) DINOv2 tokens of the reference
+            image, from ``Dino_v2MLX``.
         camera_azims: Azimuth angles for each view (for view-dependent guidance).
         num_inference_steps: Number of denoising steps.
         guidance_scale: CFG scale.
         view_size: Generation resolution.
-        seed: Random seed.
+        seed: Seed of the initial latents (the reference's ``generator``).
+            The VAE posterior samples draw from the global ``mx.random``
+            stream, as they draw from the global torch stream in the
+            reference; ``multiviewDiffusionNetMLX`` seeds it.
 
     Returns:
         dict with 'albedo' and 'mr' keys, each a list of N (H, W, 3) uint8 arrays.
     """
-    mx.random.seed(seed)
-
     n_views = len(normal_maps)
     n_pbr = 2  # albedo + mr
     latent_size = view_size // 8
-    scaling_factor = 0.18215
 
     if camera_azims is None:
         camera_azims = [0.0] * n_views
@@ -133,28 +99,44 @@ def generate_multiview_pbr(
     # ------------------------------------------------------------------
     print("  Encoding conditions...")
 
-    def encode_images(images):
-        """Encode list of images to latent space."""
-        arrays = []
-        for img in images:
-            if img.dtype == np.uint8:
-                img = img.astype(np.float32) / 255.0
-            from PIL import Image as PILImage
-            pil = PILImage.fromarray((img * 255).astype(np.uint8)).resize(
-                (view_size, view_size)
-            )
-            arr = np.array(pil).astype(np.float32) / 255.0
-            arrays.append(arr)
-        # fp16 like the PT reference (pipeline.py:245 sends inputs .half())
-        batch = mx.array(np.stack(arrays)).astype(mx.float16)  # (N, H, W, 3)
-        # vae.encode already multiplies by self.scaling_factor internally;
-        # do NOT re-multiply (was double-scaling latents to ~0.033 of the
-        # expected magnitude, making ref_latents and z_normal/z_pos
-        # essentially invisible to the UNet → washed-out diffusion output).
-        return model.vae.encode(batch * 2 - 1)
+    def to_view_size(img):
+        """(H, W, 3) array at view_size; resized through PIL if it is not."""
+        if img.shape[0] == view_size and img.shape[1] == view_size:
+            return img
+        if img.dtype != np.uint8:
+            img = (img * 255).astype(np.uint8)
+        return np.array(Image.fromarray(img).resize((view_size, view_size)))
 
-    z_normal = encode_images(normal_maps)   # (N, h, w, 4)
-    z_pos = encode_images(position_maps)    # (N, h, w, 4)
+    def convert_list_to_tensor(images):
+        """List of N (H, W, 3) images -> (1, N, H, W, 3) fp16 in [0, 1].
+
+        The reference's ``convert_pil_list_to_tensor``: float32 / 255, then
+        ``.half()``.
+        """
+        view_imgs = []
+        for img in images:
+            img = to_view_size(img)
+            if img.dtype == np.uint8:
+                img = np.asarray(img, dtype=np.float32) / 255.0
+            view_imgs.append(img.astype(np.float16))
+        return mx.array(np.stack(view_imgs)[None])
+
+    # Reference image: np.array(image) / 255.0 (float64) cast to the model
+    # dtype (pipeline.py:218-222).
+    image = to_view_size(reference_image)
+    if image.dtype == np.uint8:
+        image = image / 255.0
+    images_vae = mx.array(image.astype(np.float16)[None, None])
+
+    # Same order as the reference (reference image, normal maps, position
+    # maps): each encode draws its posterior sample from the global stream.
+    ref_latents = encode_images(model, images_vae)  # (1, 1, h, w, 4)
+
+    images_normal = convert_list_to_tensor(normal_maps)
+    z_normal = encode_images(model, images_normal)[0]  # (N, h, w, 4)
+
+    images_position = convert_list_to_tensor(position_maps)
+    z_pos = encode_images(model, images_position)[0]  # (N, h, w, 4)
     mx.synchronize()
 
     # Multi-resolution voxel indices for 3D RoPE in multiview attention.
@@ -176,20 +158,14 @@ def generate_multiview_pbr(
     # ------------------------------------------------------------------
     # 2. DINO features
     # ------------------------------------------------------------------
-    print("  Extracting DINO features...")
-    if reference_image.dtype != np.uint8:
-        ref_u8 = (reference_image * 255).astype(np.uint8)
-    else:
-        ref_u8 = reference_image
-    # Pure MLX DINO at native 518 (1370 tokens). Pool spatial grid from
-    # 37x37 down to 16x16 so the final token count (257) matches what
-    # HF DINOv2 produces at 224 input — the distribution attn_dino's
-    # to_k / to_v were trained against. HF DINO bridge OOMs 32 GB in
-    # both fp32 and fp16.
-    dino_in = preprocess_for_dino(ref_u8).astype(mx.float16)
-    dino_feat = model.dino(dino_in)  # (1, 1370, 1536)
-    dino_feat = _pool_dino_tokens(dino_feat)  # (1, 257, 1536)
-    dino_proj = model.image_proj(dino_feat)
+    # The uncond and ref batches of the CFG triple get zero DINO states
+    # (pipeline.py:307-312), and the projection runs on the triple
+    # (modules.py:1006): those two batches attend to the projection of
+    # zeros, which is not zero (the projection has a bias and a LayerNorm).
+    zero_states = mx.zeros_like(dino_hidden_states)
+    dino_hidden_states = mx.concatenate([zero_states, zero_states, dino_hidden_states])
+    del zero_states
+    dino_hidden_states = model.image_proj(dino_hidden_states)  # (3, L * 4, 1024)
     mx.synchronize()
 
     # ------------------------------------------------------------------
@@ -211,7 +187,7 @@ def generate_multiview_pbr(
     #     reference image latent.  Matches PyTorch mode "w".
     # ------------------------------------------------------------------
     print("  Extracting reference features...")
-    ref_latent = encode_images([reference_image])  # (1, h, w, 4)
+    ref_latent = ref_latents[0]  # (1, h, w, 4)
     text_ref = model.learned_text_clip["ref"]  # PT uses learned_text_clip_ref
     ref_text_batch = text_ref[None]  # (1, 77, 1024)
     # Use the dual-stream reference UNet when available — its weights are
@@ -238,14 +214,6 @@ def generate_multiview_pbr(
     text_cfg = mx.concatenate([text_neg_batch, text_full, text_full], axis=0)
     # (36, 77, 1024)
 
-    # DINO features for CFG: replicate for all 36 samples
-    # But set to zero for negative (uncond) batch
-    dino_for_cfg = mx.broadcast_to(
-        dino_proj, (n_pbr * n_views, dino_proj.shape[1], dino_proj.shape[2])
-    )
-    dino_zeros = mx.zeros_like(dino_for_cfg)
-    dino_cfg = mx.concatenate([dino_zeros, dino_for_cfg, dino_for_cfg], axis=0)
-
     # ------------------------------------------------------------------
     # 4. View-dependent guidance scale
     # ------------------------------------------------------------------
@@ -266,7 +234,8 @@ def generate_multiview_pbr(
     # 6. Denoising loop
     # ------------------------------------------------------------------
     latents = mx.random.normal(
-        (n_pbr * n_views, latent_size, latent_size, 4), dtype=mx.float16
+        (n_pbr * n_views, latent_size, latent_size, 4), dtype=mx.float16,
+        key=mx.random.key(seed),
     )
     model.scheduler.set_timesteps(num_inference_steps)
 
@@ -304,17 +273,20 @@ def generate_multiview_pbr(
             n_c = len(chunk_idx)
             text_neg_c = text_neg_batch[:n_c]
             text_full_c = text_full[mx.array(chunk_idx)]
-            dino_c = dino_for_cfg[:n_c]
+            # One DINO context per CFG batch, repeated over the samples
+            # (modules.py:667).
+            dino_shape = (n_c, *dino_hidden_states.shape[1:])
+            dino_uncond_c = mx.broadcast_to(dino_hidden_states[0:1], dino_shape)
+            dino_ref_c = mx.broadcast_to(dino_hidden_states[1:2], dino_shape)
+            dino_full_c = mx.broadcast_to(dino_hidden_states[2:3], dino_shape)
 
             # 3 CFG passes (sequential to save memory).
             # Mirrors the PyTorch pipeline (hunyuanpaintpbr/pipeline.py:300+,
             # hunyuanpaintpbr/pipeline.py:685):
-            #   uncond  -> ref_scale=0, dino=zero, prompt=neg
-            #   ref     -> ref_scale=1, dino=zero, prompt=pos
-            #   full    -> ref_scale=1, dino=full, prompt=pos
+            #   uncond  -> ref_scale=0, dino=proj(zero), prompt=neg
+            #   ref     -> ref_scale=1, dino=proj(zero), prompt=pos
+            #   full    -> ref_scale=1, dino=proj(dino), prompt=pos
             # Then: noise = uncond + g*v*(ref - uncond) + g*v*(full - ref).
-            # Earlier we passed DINO to BOTH ref and full, making
-            # (full - ref) ~= 0 and dropping half of the guidance.
 
             # Slice voxel indices to the current chunk's views
             chunk_view_ids = list(range(v_start, v_end))
@@ -331,17 +303,19 @@ def generate_multiview_pbr(
                     "voxel_resolution": vd["voxel_resolution"],
                 }
 
-            # uncond: no DINO, no ref features, neg text
+            # uncond: zero DINO states, no ref features, neg text
             pred_uncond = model.unet(
                 unet_in, t_arr, text_neg_c,
                 n_views=n_chunk, n_pbr=n_pbr,
+                dino_features=dino_uncond_c,
                 position_voxel_indices=chunk_voxel,
             )
             mx.synchronize()
 
-            # ref: ref_features ON, DINO OFF, pos text
+            # ref: ref_features ON, zero DINO states, pos text
             ctx_ref = dict(
                 n_views=n_chunk, n_pbr=n_pbr,
+                dino_features=dino_ref_c,
                 position_voxel_indices=chunk_voxel,
             )
             if ref_features is not None:
@@ -352,7 +326,7 @@ def generate_multiview_pbr(
             # full: ref_features ON, DINO ON, pos text
             ctx_full = dict(
                 n_views=n_chunk, n_pbr=n_pbr,
-                dino_features=dino_c,
+                dino_features=dino_full_c,
                 position_voxel_indices=chunk_voxel,
             )
             if ref_features is not None:
@@ -387,10 +361,8 @@ def generate_multiview_pbr(
     all_images = []
     n_total = n_pbr * n_views
     for idx in range(n_total):
-        # latents already at scaling_factor magnitude; vae.decode handles
-        # the divide internally — pass z as-is.
         z_i = latents[idx : idx + 1]
-        dec_i = model.vae.decode(z_i)
+        dec_i = model.vae.decode(z_i / model.vae.scaling_factor, return_dict=False)[0]
         img_i = mx.clip((dec_i + 1) / 2, 0, 1)
         mx.synchronize()
         all_images.append(np.array(img_i[0]))

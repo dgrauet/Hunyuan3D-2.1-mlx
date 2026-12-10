@@ -12,7 +12,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from .dino_mlx import DINOv2MLX
 from .scheduler_mlx import UniPCMultistepSchedulerMLX
 from .vae_mlx import AutoencoderKLMLX
 from .unet.blocks_mlx import Attention
@@ -186,7 +185,7 @@ def extract_reference_features(
         unet_input = mx.concatenate([ref_latent, condition_latents], axis=-1)
     elif expected_in == 12:
         # Main UNet path (use_dual_stream=False in PT terms): pad with zeros
-        pad = mx.zeros((*ref_latent.shape[:-1], 8))
+        pad = mx.zeros((*ref_latent.shape[:-1], 8), dtype=ref_latent.dtype)
         unet_input = mx.concatenate([ref_latent, pad], axis=-1)
     else:
         # Dual-stream UNet path (in_channels=4): pass the latent as-is
@@ -227,7 +226,6 @@ class HunyuanPaintModelMLX:
         self,
         unet: UNet2DConditionModelMLX,
         vae: AutoencoderKLMLX,
-        dino: DINOv2MLX,
         image_proj: ImageProjModel,
         learned_text_clip: dict,
         scheduler: UniPCMultistepSchedulerMLX,
@@ -235,7 +233,6 @@ class HunyuanPaintModelMLX:
     ):
         self.unet = unet
         self.vae = vae
-        self.dino = dino
         self.image_proj = image_proj
         self.learned_text_clip = learned_text_clip
         self.scheduler = scheduler
@@ -252,7 +249,7 @@ class HunyuanPaintModelMLX:
                 ``dgrauet/hunyuan3d-2.1-mlx``) which will be downloaded
                 via ``huggingface_hub.snapshot_download`` and cached
                 locally, or an absolute path to a local directory
-                containing ``paint_{unet,vae,dino}.safetensors``.
+                containing ``paint_{unet,vae}.safetensors``.
 
         Environment:
             HUNYUAN3D_MLX_WEIGHTS_DIR — overrides ``weights_source`` if set.
@@ -271,7 +268,6 @@ class HunyuanPaintModelMLX:
                 allow_patterns=[
                     "paint_unet.safetensors",
                     "paint_vae.safetensors",
-                    "paint_dino.safetensors",
                     "config.json",
                     "split_model.json",
                 ],
@@ -283,16 +279,6 @@ class HunyuanPaintModelMLX:
         vae_w = dict(mx.load(str(weights_dir / "paint_vae.safetensors")))
         vae.load_weights(list(vae_w.items()))
         del vae_w
-
-        # --- DINOv2 ---
-        # Run in fp16 like the PT reference (utils/multiview_utils.py:57
-        # casts Dino_v2 to torch.float16). MLX fp16 gemm/norm kernels
-        # accumulate in fp32, matching CUDA fp16 semantics.
-        print("Loading DINOv2...")
-        dino = DINOv2MLX()
-        dino_w = dict(mx.load(str(weights_dir / "paint_dino.safetensors")))
-        dino.load_weights(list(dino_w.items()))
-        del dino_w
 
         # --- UNet ---
         print("Loading UNet...")
@@ -387,7 +373,7 @@ class HunyuanPaintModelMLX:
         # torch_dtype=torch.float16 (utils/multiview_utils.py:46); mirror
         # it so any fp32 straggler in the checkpoints is downcast and the
         # forward runs in fp16 end-to-end.
-        for module in (unet, vae, dino, image_proj):
+        for module in (unet, vae, image_proj):
             module.set_dtype(mx.float16)
         if unet_dual is not None:
             unet_dual.set_dtype(mx.float16)
@@ -396,7 +382,6 @@ class HunyuanPaintModelMLX:
         model = HunyuanPaintModelMLX(
             unet=unet,
             vae=vae,
-            dino=dino,
             image_proj=image_proj,
             learned_text_clip=learned,
             scheduler=scheduler,

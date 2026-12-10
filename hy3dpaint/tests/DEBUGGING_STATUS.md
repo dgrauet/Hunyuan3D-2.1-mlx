@@ -336,7 +336,93 @@ old seed (the guidance fix alone) and by 35/255 with seed 0, which is a
 different sample: the fins come out cream, as in the input image, instead
 of green.
 
-Still different from the reference inside `generate_multiview_pbr`, and not
-touched here: DINOv2 runs at 518 px with its tokens pooled to 16 × 16 where
-the reference feeds it a 224 px crop, and the VAE encodes to the posterior
-mean where the reference samples it.
+The two differences this left inside `generate_multiview_pbr` (DINOv2 input
+size, VAE posterior) are the subject of the next section.
+
+## Conditioning: DINOv2 and VAE encoding as in the reference (fixed)
+
+**DINOv2 input.** The reference wrapper (`Dino_v2`, called from
+`multiview_utils.py`) runs the `facebook/dinov2-giant` image processor
+(shortest edge to 256, 224 px center crop) and gets 257 tokens. The MLX
+pipeline resized the image to 518 px, ran the model on 1,370 tokens and
+pooled the patch grid to 16 × 16 afterwards. That workaround dated from a
+measurement that blamed the 224 px input for a large error against
+transformers. The error was in the port: `_interpolate_pos_embed` resized
+the position embeddings with `antialias=True`, which transformers does not
+(`Dinov2Embeddings.interpolate_pos_encoding`: bicubic, `align_corners=False`).
+
+Against `Dinov2Model` (float32) on the `case_2` image, mean relative error of
+the tokens fed to the UNet:
+
+| MLX tokens | error |
+|---|---|
+| 518 px, pooled to 16 × 16 (before) | 79% (cosine 0.65 per token) |
+| 224 px, antialiased position embeddings | 11% |
+| 224 px, reference interpolation, float32 | 0.07% |
+| 224 px, reference interpolation, fp16 (what runs) | 0.21% |
+
+`dino_mlx.py` now has the interpolation in numpy (it called torch, which
+users do not have), `dino_processor` (the `BitImageProcessor` steps, equal
+to transformers' PIL-backed processor to 1e-6) and `Dino_v2MLX`, the port of
+the wrapper. As in the reference, `multiviewDiffusionNetMLX` owns it, loads
+it from `config.dino_ckpt_path` and passes `dino_hidden_states` to the
+generation.
+
+**DINO states of the uncond and ref batches.** The reference zeroes the DINO
+states of the first two batches of the guidance triple *before* the
+projection (`pipeline.py:307-312`, `modules.py:1006`), so these batches run
+`attn_dino` over `ImageProjModel(0)`. That is four distinct tokens repeated
+257 times, with an RMS of 0.53, against 0.73 for the projection of the real
+tokens: the projection has a bias and a LayerNorm. The MLX loop skipped
+`attn_dino` in those two passes. They now receive the projected zeros.
+
+**VAE encoding.** `encode_images` is the reference method: the latents are
+`posterior.sample() * scaling_factor`. The port took the posterior mean. On
+`case_2` the posterior standard deviation is 1.7e-4 on average (4.1e-3 at
+most) for latents whose standard deviation is 6.3, so this changes little.
+`AutoencoderKLMLX.encode` and `decode` now follow diffusers (a posterior
+object, no `scaling_factor` inside). Two things came with it:
+
+- The VAE GroupNorms used MLX's default `eps=1e-5`; diffusers builds them
+  with 1e-6. Not measurable with the real weights (the fp16 storage of the
+  weights dominates: 1.7e-3 mean difference on the latent means against the
+  reference VAE in float32, with either value), visible with random ones.
+- `convert_vae_weights_to_mlx` transposed Linear weights. Only tests use
+  it; the shipped weights are right (checked against the reference file).
+
+**Random streams.** The reference draws the initial latents from a
+generator seeded with 0 and the posterior samples from the global stream,
+seeded with 0 by `seed_everything`. Same here: the latents come from
+`mx.random.key(seed)`, the posterior samples from the global stream in the
+reference order (reference image, normal maps, position maps). The initial
+noise of seed 0 is therefore not the one of the previous commit.
+
+**Effect** on `case_2`, same mesh, Stage 2 end to end:
+
+| | rendered views vs before | Stage 2 |
+|---|---|---|
+| before | | 346 s |
+| after, with the previous initial noise | 31/255 mean, 58% of pixels > 20/255 | 358 s |
+| after, as shipped | 46/255 mean, 70% of pixels > 20/255 | 357 s |
+
+With the noise held, the generated albedo views lose contrast (standard
+deviation per view 31, 28, 31, 26, 18, 25 before; 27, 21, 24, 22, 15, 20
+after) and move toward the input image: the tail goes from a saturated navy
+to separate iridescent scales, the hair from blue to silver, the top from
+white to blue. The underside of the tail picks up an olive tint that the
+input image does not show from the front. `smeltr`: same kernels as the
+previous recording, all fp16 on the hot path; the fp32 copy that the token
+pooling issued 680 times is gone.
+
+Not compared with the PyTorch pipeline end to end: the components are
+(DINOv2 and the VAE at full scale, with the reference weights), the
+denoising loop is not.
+
+Still different from the reference in `generate_multiview_pbr`, found while
+reading it and not touched here:
+
+- The decoded images are quantized with a truncating `astype(np.uint8)`;
+  the reference rounds (`VaeImageProcessor.postprocess`). Half a level
+  darker on average.
+- The voxel indices of the position RoPE are computed in float32; the
+  reference computes them in fp16 (`position.half()`), sums included.

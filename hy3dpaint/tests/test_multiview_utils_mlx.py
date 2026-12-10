@@ -19,6 +19,7 @@ from utils import multiview_utils_mlx  # noqa: E402
 from utils.multiview_utils_mlx import multiviewDiffusionNetMLX  # noqa: E402
 
 CFG_PATH = os.path.join(os.path.dirname(__file__), "..", "cfgs", "hunyuan-paint-pbr.yaml")
+DINO_TOKENS = mx.zeros((1, 257, 1536), dtype=mx.float16)
 
 
 @pytest.fixture
@@ -28,6 +29,13 @@ def net(monkeypatch):
     net.pipeline = SimpleNamespace(view_size=512, scheduler=UniPCMultistepSchedulerMLX())
     net.mode = "hunyuanpaintpbr"
     net.calls = []
+    net.dino_inputs = []
+
+    def dino_v2(image):
+        net.dino_inputs.append(image)
+        return DINO_TOKENS
+
+    net.dino_v2 = dino_v2
 
     def generate(model, **kwargs):
         net.calls.append((model, kwargs))
@@ -79,6 +87,16 @@ class TestForwardOne:
         assert reference_image.dtype == np.uint8
         np.testing.assert_array_equal(reference_image, np.array(style.resize((expected, expected))))
 
+    @pytest.mark.parametrize("resize_input,expected", [(True, 64), (False, 512)])
+    def test_dino_sees_the_resized_reference_image(self, net, resize_input, expected):
+        """The reference calls ``self.dino_v2(input_images[0])`` after the resize."""
+        style = Image.fromarray(np.random.default_rng(1).integers(0, 256, (128, 128, 3), dtype=np.uint8))
+        net(style, _conditions(), custom_view_size=64, resize_input=resize_input)
+        (seen,) = net.dino_inputs
+        assert isinstance(seen, Image.Image)
+        np.testing.assert_array_equal(np.array(seen), np.array(style.resize((expected, expected))))
+        assert net.calls[0][1]["dino_hidden_states"] is DINO_TOKENS
+
     def test_view_size_defaults_to_the_model_view_size(self, net):
         net([Image.new("RGB", (512, 512))], _conditions(n_views=2, size=32))
         assert net.calls[0][1]["view_size"] == 512
@@ -101,15 +119,37 @@ class TestForwardOne:
         assert a[3] == "0"
 
 
-def test_init_reads_the_reference_config_file(monkeypatch):
+def test_init_reads_the_reference_config_file(monkeypatch, tmp_path):
+    from hunyuanpaintpbr_mlx import dino_mlx
+
     model = SimpleNamespace(scheduler=UniPCMultistepSchedulerMLX())
     seen = []
     monkeypatch.setattr(
         multiview_utils_mlx.HunyuanPaintModelMLX, "from_pretrained", staticmethod(lambda src: seen.append(src) or model)
     )
-    config = SimpleNamespace(device="gpu", multiview_cfg_path=CFG_PATH, multiview_pretrained_path="some/repo")
+
+    class FakeDino:
+        def __init__(self, dino_v2_path):
+            self.path = dino_v2_path
+            self.dtype = None
+
+        def set_dtype(self, dtype):
+            self.dtype = dtype
+
+    monkeypatch.setattr(dino_mlx, "Dino_v2MLX", FakeDino)
+    monkeypatch.delenv("HUNYUAN3D_MLX_WEIGHTS_DIR", raising=False)
+    config = SimpleNamespace(
+        device="gpu",
+        multiview_cfg_path=CFG_PATH,
+        multiview_pretrained_path=str(tmp_path),
+        dino_ckpt_path="paint_dino.safetensors",
+    )
     net = multiviewDiffusionNetMLX(config)
-    assert seen == ["some/repo"]
+    assert seen == [str(tmp_path)]
     assert net.pipeline is model
     assert net.pipeline.view_size == 512
     assert net.mode == "hunyuanpaintpbr"
+    # DINOv2 is the wrapper's, loaded from config.dino_ckpt_path next to the
+    # paint weights, in fp16 like the reference.
+    assert net.dino_v2.path == str(tmp_path / "paint_dino.safetensors")
+    assert net.dino_v2.dtype == mx.float16

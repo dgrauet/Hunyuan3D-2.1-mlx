@@ -2,13 +2,19 @@
 
 Extracts patch embeddings for conditioning the diffusion model.
 Architecture: ViT-giant (1536-dim, 40 heads, 40 layers, patch_size=14).
+
+``Dino_v2MLX`` ports the ``Dino_v2`` wrapper of
+``hunyuanpaintpbr/unet/modules.py``: the image processor of
+``facebook/dinov2-giant`` followed by the model.
 """
 
-from typing import Optional
+import math
+from typing import List, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from PIL import Image
 
 
 class PatchEmbedding(nn.Module):
@@ -104,6 +110,32 @@ class ViTBlock(nn.Module):
         return x
 
 
+def _bicubic_weights(in_size: int, out_size: int) -> np.ndarray:
+    """Weights of ``F.interpolate(mode="bicubic", align_corners=False)``.
+
+    Returns the (out_size, in_size) float32 matrix that resizes one axis:
+    cubic convolution with A = -0.75 over four taps, the taps outside the
+    input clamped to its border, as PyTorch does. MLX has no bicubic
+    resize.
+    """
+    A = -0.75
+    weights = np.zeros((out_size, in_size), dtype=np.float64)
+    scale = in_size / out_size
+    for i in range(out_size):
+        src = scale * (i + 0.5) - 0.5
+        i0 = math.floor(src)
+        t = src - i0
+        coeffs = (
+            ((A * (t + 1) - 5 * A) * (t + 1) + 8 * A) * (t + 1) - 4 * A,
+            ((A + 2) * t - (A + 3)) * t * t + 1,
+            ((A + 2) * (1 - t) - (A + 3)) * (1 - t) * (1 - t) + 1,
+            ((A * (2 - t) - 5 * A) * (2 - t) + 8 * A) * (2 - t) - 4 * A,
+        )
+        for k, coeff in enumerate(coeffs):
+            weights[i, min(max(i0 - 1 + k, 0), in_size - 1)] += coeff
+    return weights.astype(np.float32)
+
+
 class DINOv2MLX(nn.Module):
     """DINOv2 ViT-giant feature extractor.
 
@@ -145,10 +177,10 @@ class DINOv2MLX(nn.Module):
     def _interpolate_pos_embed(self, num_patches_in: int) -> mx.array:
         """Interpolate pos_embed to match ``num_patches_in`` patches.
 
-        Matches HF DINOv2's ``interpolate_pos_encoding=True`` bicubic
-        resizing with ``antialias=True`` — we run the resize in numpy via
-        scipy so the result is numerically close to HF (MLX has no native
-        bicubic upsampling). Cached so we only pay the cost once.
+        Same computation as ``Dinov2Embeddings.interpolate_pos_encoding``:
+        the trained grid is resized with ``F.interpolate(mode="bicubic",
+        align_corners=False)`` (no antialiasing) in float32, then cast back
+        to the model dtype. Cached per patch count.
         """
         trained_patches = self.pos_embed.shape[1] - 1
         if num_patches_in == trained_patches:
@@ -158,28 +190,17 @@ class DINOv2MLX(nn.Module):
         if num_patches_in in cache:
             return cache[num_patches_in]
 
-        import math
-        import torch
-        import torch.nn.functional as F
-
         g_old = int(round(math.sqrt(trained_patches)))
         g_new = int(round(math.sqrt(num_patches_in)))
         assert g_old * g_old == trained_patches
         assert g_new * g_new == num_patches_in
 
-        pos_np = np.asarray(self.pos_embed).astype(np.float32)
+        pos_np = np.asarray(self.pos_embed.astype(mx.float32))
         cls_np = pos_np[:, :1, :]
-        patch_np = pos_np[:, 1:, :].reshape(1, g_old, g_old, -1)  # NHWC
-        # Route through PyTorch's F.interpolate(mode="bicubic",
-        # antialias=True) which is what HF DINOv2 uses internally. MLX has
-        # no bicubic upsampling kernel yet, so this one cross-library call
-        # at load time is the easiest way to get bit-close to HF.
-        pt = torch.from_numpy(patch_np).permute(0, 3, 1, 2)  # (1, D, g_old, g_old)
-        pt_new = F.interpolate(
-            pt, size=(g_new, g_new), mode="bicubic", antialias=True,
-            align_corners=False,
-        )
-        patch_new = pt_new.permute(0, 2, 3, 1).numpy().reshape(1, g_new * g_new, -1)
+        patch_np = pos_np[:, 1:, :].reshape(g_old, g_old, -1)
+        weights = _bicubic_weights(g_old, g_new)
+        patch_new = np.einsum("ih,hwc,jw->ijc", weights, patch_np, weights)
+        patch_new = patch_new.reshape(1, g_new * g_new, -1)
         new_pos = mx.array(
             np.concatenate([cls_np, patch_new], axis=1)
         ).astype(self.pos_embed.dtype)
@@ -236,44 +257,99 @@ class DINOv2MLX(nn.Module):
         return features
 
 
-def preprocess_for_dino(
-    image_np: np.ndarray,
-    image_size: int = 518,
-) -> mx.array:
-    """Preprocess a numpy image for DINOv2.
+# Preprocessing of facebook/dinov2-giant (its preprocessor_config.json),
+# which the reference loads with AutoImageProcessor.
+DINO_SHORTEST_EDGE = 256
+DINO_CROP_SIZE = 224
+DINO_RESCALE_FACTOR = 1 / 255
+DINO_IMAGE_MEAN = (0.485, 0.456, 0.406)
+DINO_IMAGE_STD = (0.229, 0.224, 0.225)
 
-    Uses 518x518 (the native resolution the checkpoint's pos_embed is
-    trained for). PT's AutoImageProcessor default is 224x224, which
-    requires interpolating pos_embed and introduces numerical drift that
-    amplifies super-exponentially over the 40 ViT blocks (we measured
-    mean_rel ~130% on the final features vs HF at 224, vs ~2% at 518).
 
-    ImageProjModel downstream handles the 5.3x more tokens (1370 vs 257)
-    correctly — it's a per-token Linear projection. attn_dino in the
-    main UNet cross-attends to whatever tokens we provide; more tokens
-    give finer spatial detail for reference conditioning.
+def dino_processor(images: Union[Image.Image, List[Image.Image]]) -> np.ndarray:
+    """``BitImageProcessor.preprocess`` with the dinov2-giant settings.
+
+    Per image: convert to RGB, resize the shortest edge to 256 (PIL
+    bicubic), center crop 224 x 224, rescale by 1/255, normalize with the
+    ImageNet mean and std.
 
     Args:
-        image_np: (H, W, 3) uint8 or float32 image.
+        images: One PIL image or a list of them.
 
     Returns:
-        (1, image_size, image_size, 3) mx.array normalized.
+        (N, 224, 224, 3) float32 pixel values (NHWC, the MLX layout).
     """
-    from PIL import Image
+    if not isinstance(images, (list, tuple)):
+        images = [images]
 
-    if isinstance(image_np, np.ndarray):
-        if image_np.dtype == np.uint8:
-            image_np = image_np.astype(np.float32) / 255.0
-        img = Image.fromarray((image_np * 255).astype(np.uint8))
-    else:
-        img = image_np
+    all_images = []
+    for image in images:
+        image = image.convert("RGB")
 
-    img = img.resize((image_size, image_size), Image.BICUBIC)
-    arr = np.array(img).astype(np.float32) / 255.0
+        width, height = image.size
+        short, long = (width, height) if width <= height else (height, width)
+        new_short, new_long = DINO_SHORTEST_EDGE, int(DINO_SHORTEST_EDGE * long / short)
+        new_width, new_height = (new_short, new_long) if width <= height else (new_long, new_short)
+        image = image.resize((new_width, new_height), resample=Image.BICUBIC)
+        image = np.asarray(image)
 
-    # ImageNet normalization
-    mean = np.array([0.485, 0.456, 0.406])
-    std = np.array([0.229, 0.224, 0.225])
-    arr = (arr - mean) / std
+        top = (new_height - DINO_CROP_SIZE) // 2
+        left = (new_width - DINO_CROP_SIZE) // 2
+        image = image[top : top + DINO_CROP_SIZE, left : left + DINO_CROP_SIZE]
 
-    return mx.array(arr[None, ...])  # (1, H, W, 3)
+        image = (image.astype(np.float64) * DINO_RESCALE_FACTOR).astype(np.float32)
+
+        mean = np.array(DINO_IMAGE_MEAN, dtype=image.dtype)
+        std = np.array(DINO_IMAGE_STD, dtype=image.dtype)
+        image = (image - mean) / std
+
+        all_images.append(image)
+
+    return np.stack(all_images, axis=0)
+
+
+class Dino_v2MLX(nn.Module):
+
+    """Wrapper for DINOv2 vision transformer (frozen weights).
+
+    Provides feature extraction for reference images.
+
+    Args:
+        dino_v2_path: Path to the converted DINOv2 weights (.safetensors).
+    """
+
+    def __init__(self, dino_v2_path):
+        super().__init__()
+        self.dino_processor = dino_processor
+        self.dino_v2 = DINOv2MLX()
+        self.dino_v2.load_weights(list(mx.load(str(dino_v2_path)).items()))
+
+        self.dino_v2.eval()
+
+    def __call__(self, images):
+
+        """Processes input images through DINOv2 ViT.
+
+        Handles PIL image lists. Extracts patch embeddings and flattens
+        spatial dimensions.
+
+        Returns:
+            mx.array: Feature vectors [B, N*(num_patches), feature_dim]
+        """
+
+        if isinstance(images, (mx.array, np.ndarray)):
+            # MLX: the tensor branch of the reference (B, N, C, H, W, used
+            # in training) is not ported.
+            raise NotImplementedError("Dino_v2MLX takes PIL images")
+        else:
+            batch_size = 1
+            dino_proceesed_images = self.dino_processor(images=images)
+            dino_proceesed_images = mx.array(dino_proceesed_images)
+        dino_param = self.dino_v2.pos_embed
+        dino_proceesed_images = dino_proceesed_images.astype(dino_param.dtype)
+        dino_hidden_states = self.dino_v2(dino_proceesed_images)
+        dino_hidden_states = dino_hidden_states.astype(dino_param.dtype).reshape(
+            batch_size, -1, dino_hidden_states.shape[-1]
+        )
+
+        return dino_hidden_states

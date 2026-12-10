@@ -15,6 +15,7 @@ from omegaconf import OmegaConf
 
 from hunyuanpaintpbr_mlx.inference import generate_multiview_pbr
 from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
+from utils.image_super_utils_mlx import resolve_ckpt_path
 
 
 class multiviewDiffusionNetMLX:
@@ -26,13 +27,20 @@ class multiviewDiffusionNetMLX:
         self.cfg = cfg
         self.mode = self.cfg.model.params.stable_diffusion_config.custom_pipeline[2:]
 
-        # MLX: one call loads the converted UNet, VAE and DINOv2, in fp16
-        # like the reference. The model carries the scheduler the reference
-        # sets here (UniPC, trailing timestep spacing) and its own DINOv2,
-        # which the reference loads from config.dino_ckpt_path below.
+        # MLX: one call loads the converted UNet and VAE, in fp16 like the
+        # reference. The model carries the scheduler the reference sets here
+        # (UniPC, trailing timestep spacing).
         pipeline = HunyuanPaintModelMLX.from_pretrained(config.multiview_pretrained_path)
         setattr(pipeline, "view_size", cfg.model.params.get("view_size", 320))
         self.pipeline = pipeline
+
+        # MLX: the converted UNet always has the DINO branch (use_dino), and
+        # config.dino_ckpt_path names the converted weights, which ship with
+        # the paint weights.
+        from hunyuanpaintpbr_mlx.dino_mlx import Dino_v2MLX
+
+        self.dino_v2 = Dino_v2MLX(resolve_ckpt_path(config.dino_ckpt_path, config))
+        self.dino_v2.set_dtype(mx.float16)
 
     def seed_everything(self, seed):
         random.seed(seed)
@@ -69,10 +77,9 @@ class multiviewDiffusionNetMLX:
         position_image = [[control_images[i + num_view] for i in range(num_view)]]
 
         # MLX: generate_multiview_pbr takes one size and float arrays; the
-        # reference pipeline converts the PIL lists itself. It also computes
-        # the DINO features from the reference image. The reference passes
-        # no camera_azims, so the view-dependent guidance scale is 1 for
-        # every view; none are passed here either.
+        # reference pipeline converts the PIL lists itself. The reference
+        # passes no camera_azims, so the view-dependent guidance scale is 1
+        # for every view; none are passed here either.
         kwargs["view_size"] = custom_view_size
         kwargs["normal_maps"] = [
             np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0 for image in normal_image[0]
@@ -80,6 +87,9 @@ class multiviewDiffusionNetMLX:
         kwargs["position_maps"] = [
             np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0 for image in position_image[0]
         ]
+
+        dino_hidden_states = self.dino_v2(input_images[0])
+        kwargs["dino_hidden_states"] = dino_hidden_states
 
         sync_condition = None
 

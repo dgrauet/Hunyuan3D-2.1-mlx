@@ -1,16 +1,23 @@
-"""End-to-end paint inference on the real mermaid mesh + astronaut reference.
+"""End-to-end multiview paint inference on the ``case_2`` mesh and image.
 
-Validates that the full MLX pipeline produces coherent textures after the
-attention-head-dim fix (commit message for context). Outputs 6-view albedo
-and MR images to /tmp/full/e2e_fixed/.
+Renders the normal and position maps of 6 views, runs
+``HunyuanPaintPipelineMLX`` set up the way the multiview wrapper sets it up,
+and writes the 6 albedo and metallic-roughness views next to the maps.
+
+Manual script, not collected by pytest: it needs the converted weights
+(``dgrauet/hunyuan3d-2.1-mlx``, or ``HUNYUAN3D_MLX_WEIGHTS_DIR``) and a GPU,
+and takes about 5 minutes.
 
 Usage:
-    cd /Users/dgrauet/Work/Hunyuan3D-2.1-mlx/hy3dpaint
-    python3 tests/test_e2e_paint.py
+    cd hy3dpaint
+    python tests/test_e2e_paint.py
+    python tests/test_e2e_paint.py --image ref.png --output out_dir
 """
 
+import argparse
 import os
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -21,11 +28,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 MESH_PATH = os.path.join(
     os.path.dirname(__file__), "..", "assets", "case_2", "mesh.glb"
 )
-REF_IMAGE_PATH = "/tmp/full/ComfyUI_temp_cpzbr_00007_.png"
+REF_IMAGE_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "assets", "case_2", "image.png"
+)
 # HF repo ID (auto-downloaded via huggingface_hub) or local path override
 # via HUNYUAN3D_MLX_WEIGHTS_DIR env var.
 WEIGHTS_SOURCE = "dgrauet/hunyuan3d-2.1-mlx"
-OUT_DIR = "/tmp/full/e2e_fixed"
+OUT_DIR = os.path.join(tempfile.gettempdir(), "hunyuan3d_e2e_paint")
 
 VIEW_SIZE = 512
 N_VIEWS = 6
@@ -34,8 +43,8 @@ CFG = 3.0
 AZIMS = [0, 60, 120, 180, 240, 300]
 
 
-def main() -> None:
-    os.makedirs(OUT_DIR, exist_ok=True)
+def main(ref_image_path: str = REF_IMAGE_PATH, out_dir: str = OUT_DIR) -> None:
+    os.makedirs(out_dir, exist_ok=True)
 
     # --- Render conditions ---
     print(f"[1/4] Rendering {N_VIEWS} views at {VIEW_SIZE}px from {MESH_PATH}")
@@ -54,15 +63,21 @@ def main() -> None:
         normal_maps.append(np.asarray(n, dtype=np.float32))
         position_maps.append(np.asarray(p, dtype=np.float32))
         Image.fromarray((n * 255).astype(np.uint8)).save(
-            os.path.join(OUT_DIR, f"cond_normal_{i}_az{az}.png")
+            os.path.join(out_dir, f"cond_normal_{i}_az{az}.png")
         )
         Image.fromarray((p * 255).astype(np.uint8)).save(
-            os.path.join(OUT_DIR, f"cond_position_{i}_az{az}.png")
+            os.path.join(out_dir, f"cond_position_{i}_az{az}.png")
         )
     print(f"      rendered {len(normal_maps)} normal + position maps")
 
     # --- Reference image ---
-    ref = Image.open(REF_IMAGE_PATH).convert("RGB").resize((VIEW_SIZE, VIEW_SIZE))
+    # As Hunyuan3DPaintPipelineMLX prepares it: transparent pixels become white.
+    ref = Image.open(ref_image_path).resize((VIEW_SIZE, VIEW_SIZE))
+    if ref.mode == "RGBA":
+        white_bg = Image.new("RGB", ref.size, (255, 255, 255))
+        white_bg.paste(ref, mask=ref.getchannel("A"))
+        ref = white_bg
+    ref = ref.convert("RGB")
     print(f"[2/4] Reference image: {ref.size}")
 
     # --- Load model ---
@@ -82,6 +97,8 @@ def main() -> None:
     )
     pipeline.set_progress_bar_config(disable=True)
     pipeline.eval()
+    # As the wrapper: one view at a time through the VAE decoder.
+    pipeline.vae.enable_slicing()
     dino_v2 = Dino_v2MLX(
         resolve_ckpt_path("paint_dino.safetensors", SimpleNamespace(multiview_pretrained_path=WEIGHTS_SOURCE))
     )
@@ -110,9 +127,9 @@ def main() -> None:
 
     # --- Save ---
     for i, (al, mr) in enumerate(zip(result["albedo"], result["mr"])):
-        al.save(os.path.join(OUT_DIR, f"albedo_{i}_az{AZIMS[i]}.png"))
-        mr.save(os.path.join(OUT_DIR, f"mr_{i}_az{AZIMS[i]}.png"))
-    print(f"\nOutputs written to {OUT_DIR}")
+        al.save(os.path.join(out_dir, f"albedo_{i}_az{AZIMS[i]}.png"))
+        mr.save(os.path.join(out_dir, f"mr_{i}_az{AZIMS[i]}.png"))
+    print(f"\nOutputs written to {out_dir}")
 
     # Report rough stats on the first albedo view to catch cyan-blob regressions
     a0 = np.asarray(result["albedo"][0], dtype=np.float32) / 255.0
@@ -123,4 +140,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--image", default=REF_IMAGE_PATH, help="reference image")
+    parser.add_argument("--output", default=OUT_DIR, help="directory to write the views to")
+    args = parser.parse_args()
+    main(args.image, args.output)

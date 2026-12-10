@@ -17,7 +17,8 @@
 
 This table is the plain SD 2.1 UNet, without the 2.5D attention paths. The
 whole paint pipeline against the reference one is in
-[the last section](#the-25d-unet-against-the-reference-pipeline-fixed).
+[the section on the 2.5D UNet](#the-25d-unet-against-the-reference-pipeline-fixed),
+and its current numbers in [the last one](#structure-the-mlx-files-mirror-pipelinepy-and-modulespy).
 
 ## Root cause (identified and fixed)
 
@@ -341,8 +342,9 @@ old seed (the guidance fix alone) and by 35/255 with seed 0, which is a
 different sample: the fins come out cream, as in the input image, instead
 of green.
 
-The two differences this left inside `generate_multiview_pbr` (DINOv2 input
-size, VAE posterior) are the subject of the next section.
+The two differences this left inside the multiview diffusion, then a
+`generate_multiview_pbr` function (DINOv2 input size, VAE posterior), are
+the subject of the next section.
 
 ## Conditioning: DINOv2 and VAE encoding as in the reference (fixed)
 
@@ -524,10 +526,79 @@ Stage 2 takes 358 s (357 s before). `smeltr`: the same float32 kernels as
 the previous recording, with the same dispatch counts; the hot path is
 fp16.
 
-Left as it was: `generate_multiview_pbr` and the 2.5D transformer block
-compute what the reference computes, but they are not laid out like
-`pipeline.py` and `modules.py` (no `HunyuanPaintPipelineMLX`, no
-`UNet2p5DConditionModelMLX`, three sequential guidance passes instead of
-one batch of three). `SelfAttnProcessor` and `PoseRoPEAttnProcessor` in
-`attn_processor_mlx.py` are not used by the UNet, which has that code
-inline.
+What was left as it was, the layout of the code, is the subject of the
+next section.
+
+## Structure: the MLX files mirror `pipeline.py` and `modules.py`
+
+The previous sections made the paint code compute what the reference
+computes. It was still laid out its own way: a `generate_multiview_pbr`
+function, a `load_model.py`, the 2.5D attention paths written inline in the
+transformer block, three sequential guidance passes. It now has the
+reference's classes, methods and signatures, file for file:
+
+| reference | MLX |
+|---|---|
+| `hunyuanpaintpbr/pipeline.py`: `HunyuanPaintPipeline` | `hunyuanpaintpbr_mlx/pipeline_mlx.py`: `HunyuanPaintPipelineMLX` |
+| `hunyuanpaintpbr/unet/modules.py`: `UNet2p5DConditionModel`, `Basic2p5DTransformerBlock`, `ImageProjModel`, `Dino_v2`, voxel indices | `hunyuanpaintpbr_mlx/unet/modules_mlx.py` |
+| `hunyuanpaintpbr/unet/attn_processor.py`: `SelfAttnProcessor2_0`, `RefAttnProcessor2_0`, `PoseRoPEAttnProcessor2_0` | `hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py` |
+| diffusers: `StableDiffusionPipeline`, `VaeImageProcessor`, `retrieve_timesteps` | `hunyuanpaintpbr_mlx/diffusers_mlx.py`, what the pipeline uses of them |
+| diffusers: `UNet2DConditionModel`, `Attention`, `BasicTransformerBlock` | `hunyuanpaintpbr_mlx/unet/unet_mlx.py`, `blocks_mlx.py` |
+
+`UNet2p5DConditionModelMLX` wraps a plain UNet as the reference does:
+`init_attention` replaces each transformer block by a
+`Basic2p5DTransformerBlock` that holds the original one, `unet_dual` is a
+copy of the plain UNet, and the conditions travel through
+`cross_attention_kwargs`. In `utils/multiview_utils_mlx.py`, `forward_one`
+is the reference's but for the generator (a PRNG key) and the class name it
+checks.
+`test_paint_pipeline_mirrors_reference.py` parses both sides and compares
+the classes, their methods in order and their signatures, and the source of
+the methods that have no tensor code.
+
+What this changed in what runs:
+
+- **One batch of three.** The three guidance predictions come from one UNet
+  call on `[uncond, ref, full]` (36 samples at 6 views) instead of three
+  calls of 12. "No reference" is `ref_scale = 0` on the output of the
+  reference attention, as in the reference, not a skipped attention.
+- **Rotary embeddings computed once.** The reference keeps them in the
+  cache of the call; the previous code recomputed them at every attention.
+- **Latents in the model dtype.** The loop kept them in fp16 even with a
+  float32 model, which is where the residual difference of the float32 rows
+  of the previous section came from.
+- **Strict weight loading.** The converted checkpoint names the parameters
+  of the wrapped block without its `transformer.` level and the output
+  projections without their index; `from_pretrained` renames the 1,747 keys
+  and loads with `strict=True`.
+
+Documented deviation: the reference decodes the 12 views in one VAE call.
+At 512 px that is a 24 GB peak of unified memory, against 9 GB for the
+denoising loop. `AutoencoderKLMLX` has diffusers' `enable_slicing`, and the
+MLX wrapper turns it on: one view at a time, same images.
+
+**Against the reference** (`compare_paint_pipeline_pytorch.py`, 15 steps,
+same noise), latents at the last step and images (0 to 255):
+
+| | fp16 (what runs) | float32 |
+|---|---|---|
+| `case_2` maps, 256 px, 6 views | 1.2%, 0.24 | 0.002%, 0.001 |
+| `case_2` maps, 512 px, 2 views | 1.7%, 0.26 | 0.002%, 0.003 |
+| sphere (script default), 256 px, 6 views | 5.1%, 1.2 | 0.006%, 0.002 |
+
+In float32 the port is the reference to float precision, over the whole
+trajectory. The fp16 rows are rounding: 0.03% after the first step,
+amplified from there, and of the same size as before the change (1.1% and
+0.23 on the first row).
+
+**Against the previous code** (512 px, 6 views, `case_2`, same mesh, same
+noise): the generated views differ by 0.10/255 (albedo) and 0.03/255
+(metallic-roughness) on average, the rendered views of the textured mesh by
+1.1/255 (0.06% of the foreground pixels by more than 20/255). A batch of
+three does not round like three batches of one. Stage 2 takes 354 s (358 s
+before); a denoising step takes about 17 s either way. `smeltr`: the hot
+path is fp16 (`steel_attention_float16`, fp16 GEMMs and convolutions); the
+kernels with float32 operands go from an estimated 45 s of GPU time to 11 s,
+mostly the rotary embeddings that are no longer recomputed. What remains in
+float32 in the UNet is the reference's own island: the rotation of the
+queries and keys (`x.float() * cos + x_rotated.float() * sin`, cast back).

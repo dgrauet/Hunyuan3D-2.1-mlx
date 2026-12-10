@@ -106,11 +106,71 @@ class ResnetBlock2D(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Attention Block (for UNet transformer blocks)
+# Attention (diffusers.models.attention_processor)
 # ---------------------------------------------------------------------------
+
+class AttnProcessor2_0:
+    """Scaled dot-product attention: the default processor of ``Attention``.
+
+    Port of ``diffusers.models.attention_processor.AttnProcessor2_0`` for
+    (B, L, C) inputs, without attention mask.
+    """
+
+    def __call__(
+        self,
+        attn: "Attention",
+        hidden_states: mx.array,
+        encoder_hidden_states: Optional[mx.array] = None,
+        attention_mask: Optional[mx.array] = None,
+        temb: Optional[mx.array] = None,
+        *args,
+        **kwargs,
+    ) -> mx.array:
+        batch_size, sequence_length, _ = (
+            hidden_states.shape if encoder_hidden_states is None else encoder_hidden_states.shape
+        )
+
+        if attention_mask is not None:
+            attention_mask = attn.prepare_attention_mask(attention_mask, sequence_length, batch_size)
+
+        query = attn.to_q(hidden_states)
+
+        if encoder_hidden_states is None:
+            encoder_hidden_states = hidden_states
+
+        key = attn.to_k(encoder_hidden_states)
+        value = attn.to_v(encoder_hidden_states)
+
+        inner_dim = key.shape[-1]
+        head_dim = inner_dim // attn.heads
+
+        query = query.reshape(batch_size, -1, attn.heads, head_dim).transpose(0, 2, 1, 3)
+        key = key.reshape(batch_size, -1, attn.heads, head_dim).transpose(0, 2, 1, 3)
+        value = value.reshape(batch_size, -1, attn.heads, head_dim).transpose(0, 2, 1, 3)
+
+        # The fused kernel: an explicit softmax(QK^T)V would allocate the
+        # (L, L_ctx) scores of every head.
+        hidden_states = mx.fast.scaled_dot_product_attention(
+            query, key, value, scale=head_dim ** -0.5, mask=attention_mask
+        )
+
+        hidden_states = hidden_states.transpose(0, 2, 1, 3).reshape(batch_size, -1, attn.heads * head_dim)
+
+        # linear proj
+        hidden_states = attn.to_out[0](hidden_states)
+        # dropout
+        hidden_states = attn.to_out[1](hidden_states)
+
+        return hidden_states
+
 
 class Attention(nn.Module):
     """Multi-head attention with optional cross-attention.
+
+    Port of ``diffusers.models.attention_processor.Attention``, restricted
+    to what the SD 2.1 UNet and the 2.5D processors use: the projections
+    and a ``processor`` that does the computation. As in diffusers,
+    ``to_out`` is ``[Linear, Dropout]``.
 
     Input: (B, L, C) where L = H*W for spatial attention.
     """
@@ -121,279 +181,171 @@ class Attention(nn.Module):
         cross_attention_dim: Optional[int] = None,
         heads: int = 8,
         dim_head: int = 64,
+        dropout: float = 0.0,
+        bias: bool = False,
+        upcast_attention: bool = False,
+        out_bias: bool = True,
+        processor=None,
     ):
         super().__init__()
-        inner_dim = heads * dim_head
-        cross_attention_dim = cross_attention_dim or query_dim
-        self.heads = heads
-        self.dim_head = dim_head
+        self.inner_dim = dim_head * heads
+        self.query_dim = query_dim
+        self.is_cross_attention = cross_attention_dim is not None
+        self.cross_attention_dim = cross_attention_dim if cross_attention_dim is not None else query_dim
+        self.upcast_attention = upcast_attention
+        self.rescale_output_factor = 1.0
+        self.residual_connection = False
+        self.dropout = dropout
         self.scale = dim_head ** -0.5
+        self.heads = heads
+        # No cross-attention norm, spatial norm or group norm in this UNet.
+        self.norm_cross = None
 
-        self.to_q = nn.Linear(query_dim, inner_dim, bias=False)
-        self.to_k = nn.Linear(cross_attention_dim, inner_dim, bias=False)
-        self.to_v = nn.Linear(cross_attention_dim, inner_dim, bias=False)
-        self.to_out = nn.Linear(inner_dim, query_dim)
+        self.to_q = nn.Linear(query_dim, self.inner_dim, bias=bias)
+        self.to_k = nn.Linear(self.cross_attention_dim, self.inner_dim, bias=bias)
+        self.to_v = nn.Linear(self.cross_attention_dim, self.inner_dim, bias=bias)
+        self.to_out = [nn.Linear(self.inner_dim, query_dim, bias=out_bias), nn.Dropout(dropout)]
+
+        if processor is None:
+            processor = AttnProcessor2_0()
+        self.set_processor(processor)
+
+    def set_processor(self, processor) -> None:
+        self.processor = processor
+
+    def prepare_attention_mask(self, attention_mask, target_length, batch_size, out_dim=3):
+        raise NotImplementedError("attention masks are not ported; the paint pipeline passes none")
 
     def __call__(
         self,
         hidden_states: mx.array,
         encoder_hidden_states: Optional[mx.array] = None,
+        attention_mask: Optional[mx.array] = None,
+        **cross_attention_kwargs,
     ) -> mx.array:
         """
         Args:
             hidden_states: (B, L, C)
             encoder_hidden_states: (B, L_ctx, C_ctx) for cross-attention.
+            cross_attention_kwargs: passed to the processor.
         """
-        context = encoder_hidden_states if encoder_hidden_states is not None else hidden_states
-        B, L, _ = hidden_states.shape
-
-        q = self.to_q(hidden_states)
-        k = self.to_k(context)
-        v = self.to_v(context)
-
-        # Reshape to multi-head: (B, L, H*D) → (B, H, L, D)
-        def reshape_heads(x):
-            return x.reshape(B, -1, self.heads, self.dim_head).transpose(0, 2, 1, 3)
-
-        q, k, v = reshape_heads(q), reshape_heads(k), reshape_heads(v)
-
-        # Use the fused flash-attention kernel — explicit softmax(QK^T)V
-        # builds a (L, L_ctx) scores tensor per head per layer and blows
-        # past unified-memory limits when L is large (multiview attention
-        # at 6 views * 4096 tokens = 24k).
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
-
-        # Reshape back: (B, H, L, D) -> (B, L, H*D)
-        out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.to_out(out)
+        return self.processor(
+            self,
+            hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            attention_mask=attention_mask,
+            **cross_attention_kwargs,
+        )
 
 
 # ---------------------------------------------------------------------------
-# BasicTransformerBlock
+# BasicTransformerBlock (diffusers.models.attention)
 # ---------------------------------------------------------------------------
 
 class BasicTransformerBlock(nn.Module):
-    """Standard transformer block with self-attention + cross-attention + FFN."""
+    """Standard transformer block with self-attention + cross-attention + FFN.
+
+    Port of ``diffusers.models.attention.BasicTransformerBlock`` with the
+    ``layer_norm`` normalization of SD 2.1. In the paint UNets every block
+    is wrapped in a ``Basic2p5DTransformerBlock`` (``modules_mlx.py``),
+    which reads the attributes set here and has its own forward.
+    """
 
     def __init__(
         self,
         dim: int,
         num_attention_heads: int = 8,
         attention_head_dim: int = 64,
+        dropout: float = 0.0,
         cross_attention_dim: Optional[int] = None,
+        attention_bias: bool = False,
+        only_cross_attention: bool = False,
+        upcast_attention: bool = False,
     ):
         super().__init__()
         self.dim = dim
         self.num_attention_heads = num_attention_heads
         self.attention_head_dim = attention_head_dim
+        self.dropout = dropout
+        self.cross_attention_dim = cross_attention_dim
+        self.attention_bias = attention_bias
+        self.only_cross_attention = only_cross_attention
 
-        # Self-attention
+        self.norm_type = "layer_norm"
+        self.pos_embed = None
+
+        # 1. Self-Attn
         self.norm1 = nn.LayerNorm(dim)
         self.attn1 = Attention(
             query_dim=dim,
             heads=num_attention_heads,
             dim_head=attention_head_dim,
+            dropout=dropout,
+            bias=attention_bias,
+            cross_attention_dim=cross_attention_dim if only_cross_attention else None,
+            upcast_attention=upcast_attention,
         )
 
-        # Cross-attention
+        # 2. Cross-Attn
         self.norm2 = nn.LayerNorm(dim)
         self.attn2 = Attention(
             query_dim=dim,
-            cross_attention_dim=cross_attention_dim or dim,
+            cross_attention_dim=cross_attention_dim,
             heads=num_attention_heads,
             dim_head=attention_head_dim,
+            dropout=dropout,
+            bias=attention_bias,
+            upcast_attention=upcast_attention,
         )
 
-        # Feed-forward
+        # 3. Feed-forward
         self.norm3 = nn.LayerNorm(dim)
         self.ff = FeedForward(dim)
+
+        # let chunk size default to None
+        self._chunk_size = None
+        self._chunk_dim = 0
 
     def __call__(
         self,
         hidden_states: mx.array,
+        attention_mask: Optional[mx.array] = None,
         encoder_hidden_states: Optional[mx.array] = None,
-        temb: Optional[mx.array] = None,
-        **kwargs,
+        encoder_attention_mask: Optional[mx.array] = None,
+        timestep: Optional[mx.array] = None,
+        cross_attention_kwargs: Optional[dict] = None,
+        class_labels: Optional[mx.array] = None,
+        added_cond_kwargs: Optional[dict] = None,
     ) -> mx.array:
-        """(B, L, C) → (B, L, C)
+        """(B, L, C) → (B, L, C)"""
+        # 0. Self-Attention
+        norm_hidden_states = self.norm1(hidden_states)
 
-        If 2.5D modules are attached (by _enhance_unet), they participate:
-        - MDA: material-dimension self-attention (split albedo/MR)
-        - Multiview: cross-view self-attention
-        - Reference: cross-attention to cached reference features
-        - DINO: cross-attention to vision features
+        cross_attention_kwargs = cross_attention_kwargs.copy() if cross_attention_kwargs is not None else {}
 
-        kwargs:
-            dino_features: (B, N_dino, C) DINO projected features
-            n_views: int, number of views per material
-            n_pbr: int, number of materials (2)
-            ref_features: (B, L_ref, C) cached reference features (optional)
-        """
-        n_views = kwargs.get("n_views", 0)
-        n_pbr = kwargs.get("n_pbr", 2)
-        has_25d = hasattr(self, "attn_multiview")
+        attn_output = self.attn1(
+            norm_hidden_states,
+            encoder_hidden_states=encoder_hidden_states if self.only_cross_attention else None,
+            attention_mask=attention_mask,
+            **cross_attention_kwargs,
+        )
+        hidden_states = attn_output + hidden_states
 
-        # --- Capture mode: store post-norm1 (pre-attn1) features for reference ---
-        _capture_dict = kwargs.get("_capture_dict")
+        # 3. Cross-Attention
+        norm_hidden_states = self.norm2(hidden_states)
+        attn_output = self.attn2(
+            norm_hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            attention_mask=encoder_attention_mask,
+            **cross_attention_kwargs,
+        )
+        hidden_states = attn_output + hidden_states
 
-        # --- Step 1: Self-attention (with MDA if available) ---
-        norm_hs = self.norm1(hidden_states)
+        # 4. Feed-forward
+        norm_hidden_states = self.norm3(hidden_states)
+        ff_output = self.ff(norm_hidden_states)
+        hidden_states = ff_output + hidden_states
 
-        # --- Capture: write mode (BEFORE attn1 output is applied) ---
-        # Matches PyTorch: condition_embed_dict[layer_name] =
-        #   rearrange(norm_hidden_states, "(b n) l c -> b (n l) c", n=num_in_batch)
-        if _capture_dict is not None:
-            block_id = getattr(self, "_block_id", "unknown")
-            B_total, L, C = norm_hs.shape
-            # For ref extraction, n_views=1 => (B, L, C) unchanged.
-            ref_n = kwargs.get("_ref_n_views", 1)
-            if ref_n < 1:
-                ref_n = 1
-            reshaped = norm_hs.reshape(B_total // ref_n, ref_n * L, C)
-            _capture_dict[block_id] = reshaped
-
-        if has_25d and hasattr(self.attn1, "processor") and n_views > 0:
-            # MDA: process each material separately with its own projections
-            B_total, L, C = hidden_states.shape
-            B = B_total // (n_pbr * n_views)
-
-            # Standard attention for albedo (first material)
-            albedo_idx = list(range(0, B * n_views))
-            mr_idx = list(range(B * n_views, B * n_pbr * n_views))
-
-            hs_albedo = norm_hs[mx.array(albedo_idx)]
-            hs_mr = norm_hs[mx.array(mr_idx)]
-
-            # Albedo uses standard attn1 projections
-            attn_albedo = self.attn1(hs_albedo)
-
-            # MR uses processor's projections
-            proc = self.attn1.processor
-            q = proc.to_q_mr(hs_mr)
-            k = proc.to_k_mr(hs_mr)
-            v = proc.to_v_mr(hs_mr)
-            heads = self.attn1.heads
-            dim_head = C // heads
-
-            def _reshape_heads(x):
-                return x.reshape(x.shape[0], -1, heads, dim_head).transpose(0, 2, 1, 3)
-
-            scores = (_reshape_heads(q) @ _reshape_heads(k).transpose(0, 1, 3, 2)) * (dim_head ** -0.5)
-            attn_mr = (mx.softmax(scores, axis=-1) @ _reshape_heads(v))
-            attn_mr = attn_mr.transpose(0, 2, 1, 3).reshape(hs_mr.shape[0], L, C)
-            attn_mr = proc.to_out_mr(attn_mr)
-
-            # Recombine
-            attn_out = mx.concatenate([attn_albedo, attn_mr], axis=0)
-        else:
-            attn_out = self.attn1(norm_hs)
-
-        hidden_states = attn_out + hidden_states
-
-        # --- Step 2: Reference attention (if features provided) ---
-        # modules.py:586-609. The query is the albedo half of
-        # norm_hidden_states; RefAttnProcessor2_0 returns the residual of
-        # every material.
-        ref_features = kwargs.get("ref_features")
-        if has_25d and hasattr(self, "attn_refview") and ref_features is not None:
-            block_id = getattr(self, "_block_id", None)
-            if block_id is not None and block_id in ref_features:
-                condition_embed = ref_features[block_id]  # (B_ref, n_ref*L, C)
-                B_total, L, C = hidden_states.shape
-                nv = max(int(n_views) if n_views else 1, 1)
-                np_ = max(int(n_pbr) if n_pbr else 1, 1)
-                B_batch = B_total // (np_ * nv)
-
-                #! Only using albedo features for reference attention
-                ref_norm_hidden_states = norm_hs.reshape(B_batch, np_, nv * L, C)[:, 0]
-
-                if condition_embed.shape[0] < B_batch:
-                    condition_embed = mx.broadcast_to(
-                        condition_embed, (B_batch,) + condition_embed.shape[1:]
-                    )
-
-                attn_output = self.attn_refview.processor(
-                    self.attn_refview,
-                    ref_norm_hidden_states,
-                    encoder_hidden_states=condition_embed,
-                )  # b n_pbr (n l) c
-                attn_output = attn_output.reshape(B_total, L, C)
-                hidden_states = attn_output + hidden_states
-
-        # --- Step 3: Multiview attention (with optional 3D RoPE) ---
-        if has_25d and n_views > 1:
-            B_total, L, C = hidden_states.shape
-            B_mat = B_total // n_views  # B * n_pbr
-
-            # IMPORTANT: PT uses the SAME norm_hidden_states for self-attn,
-            # ref-attn, and multiview-attn — all computed from the ORIGINAL
-            # input to the block. Recomputing norm1(updated_hidden_states)
-            # here was producing a totally different signal and led to
-            # tiger-stripe-style noise when MV was active.
-            mv_input = norm_hs.reshape(B_mat, n_views * L, C)
-
-            # Optional 3D RoPE (matches PT's PoseRoPEAttnProcessor):
-            # position_voxel_indices is keyed by the MULTIVIEW seq length
-            # (n_views * L), not the per-view L (PT modules.py:618 uses
-            # multivew_hidden_states.shape[1]). Without this lookup the
-            # RoPE never fired and the model — trained with RoPE — output
-            # garbage when multiview attention was active.
-            mv_seq_len = n_views * L
-            position_voxel_indices = kwargs.get("position_voxel_indices")
-            pos_idx_dict = None
-            if position_voxel_indices is not None and mv_seq_len in position_voxel_indices:
-                pos_idx_dict = position_voxel_indices[mv_seq_len]
-
-            if pos_idx_dict is not None:
-                from .attn_processor_mlx import RotaryEmbedding
-                attn = self.attn_multiview
-                heads = attn.heads
-                head_dim = attn.dim_head
-
-                def _split_heads(t):
-                    B, NL, C = t.shape
-                    return t.reshape(B, NL, heads, head_dim).transpose(0, 2, 1, 3)
-
-                q = _split_heads(attn.to_q(mv_input))
-                k = _split_heads(attn.to_k(mv_input))
-                v = _split_heads(attn.to_v(mv_input))
-
-                vi = pos_idx_dict["voxel_indices"]
-                vr = pos_idx_dict["voxel_resolution"]
-                cos, sin = RotaryEmbedding.get_3d_rotary_pos_embed(vi, head_dim, vr)
-                q = RotaryEmbedding.apply_rotary_emb(q, (cos, sin))
-                k = RotaryEmbedding.apply_rotary_emb(k, (cos, sin))
-
-                # Use mx.fast.scaled_dot_product_attention for memory-
-                # efficient flash-attention style fused kernel (the multiview
-                # seq_len = n_views * L can be 6*4096 = 24k tokens; the
-                # explicit softmax(QK^T)V allocates a 24k*24k matrix per
-                # head per layer and OOMs on M-series unified memory).
-                mv_out = mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=head_dim ** -0.5,
-                )
-                mv_out = mv_out.transpose(0, 2, 1, 3).reshape(B_mat, n_views * L, C)
-                mv_out = attn.to_out(mv_out)
-            else:
-                mv_out = self.attn_multiview(mv_input)
-
-            mv_out = mv_out.reshape(B_total, L, C)
-            hidden_states = mv_out + hidden_states
-
-        # --- Step 4: Text cross-attention ---
-        # PT modules.py computes norm2 ONCE and reuses it for BOTH text
-        # and DINO cross-attention (DINO uses the pre-attn2 norm, not the
-        # post-attn2 recomputed one).
-        norm2_hs = self.norm2(hidden_states)
-        hidden_states = self.attn2(norm2_hs, encoder_hidden_states) + hidden_states
-
-        # --- Step 5: DINO cross-attention ---
-        dino_features = kwargs.get("dino_features")
-        if has_25d and hasattr(self, "attn_dino") and dino_features is not None:
-            hidden_states = self.attn_dino(norm2_hs, dino_features) + hidden_states
-
-        # --- Step 6: FFN ---
-        hidden_states = self.ff(self.norm3(hidden_states)) + hidden_states
         return hidden_states
 
 
@@ -459,8 +411,11 @@ class Transformer2DModel(nn.Module):
         self,
         hidden_states: mx.array,
         encoder_hidden_states: Optional[mx.array] = None,
-        temb: Optional[mx.array] = None,
-        **kwargs,
+        timestep: Optional[mx.array] = None,
+        class_labels: Optional[mx.array] = None,
+        cross_attention_kwargs: Optional[dict] = None,
+        attention_mask: Optional[mx.array] = None,
+        encoder_attention_mask: Optional[mx.array] = None,
     ) -> mx.array:
         """(B, H, W, C) → (B, H, W, C)"""
         residual = hidden_states
@@ -472,7 +427,13 @@ class Transformer2DModel(nn.Module):
 
         for block in self.transformer_blocks:
             hidden_states = block(
-                hidden_states, encoder_hidden_states, temb, **kwargs
+                hidden_states,
+                attention_mask=attention_mask,
+                encoder_hidden_states=encoder_hidden_states,
+                encoder_attention_mask=encoder_attention_mask,
+                timestep=timestep,
+                cross_attention_kwargs=cross_attention_kwargs,
+                class_labels=class_labels,
             )
 
         hidden_states = self.proj_out(hidden_states)
@@ -593,12 +554,16 @@ class CrossAttnDownBlock2D(nn.Module):
         hidden_states: mx.array,
         temb: mx.array,
         encoder_hidden_states: Optional[mx.array] = None,
-        **kwargs,
+        cross_attention_kwargs: Optional[dict] = None,
     ) -> tuple:
         output_states = []
         for resnet, attn in zip(self.resnets, self.attentions):
             hidden_states = resnet(hidden_states, temb)
-            hidden_states = attn(hidden_states, encoder_hidden_states, **kwargs)
+            hidden_states = attn(
+                hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                cross_attention_kwargs=cross_attention_kwargs,
+            )
             output_states.append(hidden_states)
 
         if self.downsamplers is not None:
@@ -620,6 +585,7 @@ class UNetMidBlock2DCrossAttn(nn.Module):
         transformer_layers_per_block: int = 1,
     ):
         super().__init__()
+        self.has_cross_attention = True
         attention_head_dim = in_channels // num_attention_heads
 
         self.resnets = [
@@ -641,10 +607,14 @@ class UNetMidBlock2DCrossAttn(nn.Module):
         hidden_states: mx.array,
         temb: mx.array,
         encoder_hidden_states: Optional[mx.array] = None,
-        **kwargs,
+        cross_attention_kwargs: Optional[dict] = None,
     ) -> mx.array:
         hidden_states = self.resnets[0](hidden_states, temb)
-        hidden_states = self.attentions[0](hidden_states, encoder_hidden_states, **kwargs)
+        hidden_states = self.attentions[0](
+            hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            cross_attention_kwargs=cross_attention_kwargs,
+        )
         hidden_states = self.resnets[1](hidden_states, temb)
         return hidden_states
 
@@ -745,7 +715,7 @@ class CrossAttnUpBlock2D(nn.Module):
         temb: mx.array,
         res_hidden_states: list,
         encoder_hidden_states: Optional[mx.array] = None,
-        **kwargs,
+        cross_attention_kwargs: Optional[dict] = None,
     ) -> mx.array:
         for resnet, attn in zip(self.resnets, self.attentions):
             res = res_hidden_states.pop()
@@ -753,7 +723,11 @@ class CrossAttnUpBlock2D(nn.Module):
                 [hidden_states, res], axis=-1
             )
             hidden_states = resnet(hidden_states, temb)
-            hidden_states = attn(hidden_states, encoder_hidden_states, **kwargs)
+            hidden_states = attn(
+                hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                cross_attention_kwargs=cross_attention_kwargs,
+            )
 
         if self.upsamplers is not None:
             hidden_states = self.upsamplers[0](hidden_states)

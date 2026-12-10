@@ -243,6 +243,29 @@ class TestAutoEncoderKLMLX:
         mx.eval(latent)
         assert latent.shape == (1, 16, 16, 4)
 
+    def test_sliced_decoding_gives_the_same_images(self):
+        """``enable_slicing``: one latent at a time through the decoder."""
+        vae = AutoencoderKLMLX(block_out_channels=(32, 64, 64, 64))
+        z = mx.random.normal((3, 4, 4, 4))
+        whole = vae.decode(z).sample
+        assert vae.use_slicing is False
+
+        calls = []
+        decode_one = vae._decode
+        vae._decode = lambda z_slice, *args, **kwargs: calls.append(z_slice.shape) or decode_one(
+            z_slice, *args, **kwargs
+        )
+        vae.enable_slicing()
+        sliced = vae.decode(z, return_dict=False)[0]
+        assert calls == [(1, 4, 4, 4)] * 3
+        assert sliced.shape == whole.shape == (3, 32, 32, 3)
+        assert np.allclose(np.array(sliced), np.array(whole), atol=1e-5)
+
+        calls.clear()
+        vae.disable_slicing()
+        vae.decode(z)
+        assert calls == [(3, 4, 4, 4)]
+
     def test_decode_shape_128(self):
         """(1, 16, 16, 4) -> (1, 128, 128, 3)"""
         vae = AutoencoderKLMLX()

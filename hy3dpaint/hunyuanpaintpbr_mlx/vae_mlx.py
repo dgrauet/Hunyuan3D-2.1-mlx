@@ -6,6 +6,7 @@ All tensors use NHWC layout: (B, H, W, C).
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Dict, Optional, Tuple
 
 import mlx.core as mx
@@ -356,12 +357,35 @@ class AutoencoderKLMLX(nn.Module):
         scaling_factor: float = 0.18215,
     ):
         super().__init__()
+        self.config = SimpleNamespace(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            latent_channels=latent_channels,
+            block_out_channels=tuple(block_out_channels),
+            scaling_factor=scaling_factor,
+        )
         self.scaling_factor = scaling_factor
         self.encoder = Encoder(in_channels, latent_channels, block_out_channels)
         self.decoder = Decoder(out_channels, latent_channels, block_out_channels)
         # Post-quantization conv pair (identity-initialized in SD)
         self.quant_conv = nn.Conv2d(2 * latent_channels, 2 * latent_channels, kernel_size=1)
         self.post_quant_conv = nn.Conv2d(latent_channels, latent_channels, kernel_size=1)
+
+        self.use_slicing = False
+
+    def enable_slicing(self):
+        r"""
+        Enable sliced VAE decoding. When this option is enabled, the VAE will split the input tensor in slices to
+        compute decoding in several steps. This is useful to save some memory and allow larger batch sizes.
+        """
+        self.use_slicing = True
+
+    def disable_slicing(self):
+        r"""
+        Disable sliced VAE decoding. If `enable_slicing` was previously enabled, this method will go back to computing
+        decoding in one step.
+        """
+        self.use_slicing = False
 
     def encode(self, x: mx.array, return_dict: bool = True):
         """Encode a batch of images into latents.
@@ -383,18 +407,38 @@ class AutoencoderKLMLX(nn.Module):
 
         return AutoencoderKLOutput(latent_dist=posterior)
 
-    def decode(self, z: mx.array, return_dict: bool = True):
+    def decode(self, z: mx.array, return_dict: bool = True, generator=None):
         """Decode a batch of latents into images.
 
         Args:
             z: (B, H/8, W/8, 4) latents, already divided by scaling_factor.
             return_dict: Return a ``DecoderOutput`` instead of a tuple.
+            generator: Unused, as in diffusers.
 
         Returns:
             The (B, H, W, 3) decoded images, as ``DecoderOutput.sample`` or
             the first tuple element.
         """
+        if self.use_slicing and z.shape[0] > 1:
+            decoded_slices = []
+            for z_slice in mx.split(z, z.shape[0]):
+                decoded_slice = self._decode(z_slice).sample
+                # MLX: arrays are lazy; a slice is computed before the
+                # next one, or the graph would hold the whole batch.
+                mx.eval(decoded_slice)
+                decoded_slices.append(decoded_slice)
+            decoded = mx.concatenate(decoded_slices)
+        else:
+            decoded = self._decode(z).sample
+
+        if not return_dict:
+            return (decoded,)
+
+        return DecoderOutput(sample=decoded)
+
+    def _decode(self, z: mx.array, return_dict: bool = True):
         z = self.post_quant_conv(z)
+
         dec = self.decoder(z)
 
         if not return_dict:

@@ -25,13 +25,13 @@ The reference attention runs on the CPU without a memory-efficient kernel:
 fit in 16 GB and take about 5 minutes.
 
 Measured with the rendered maps of case_2 passed through ``--inputs``, 15
-steps: latents within 1.1% of the reference at the last step with the MLX
-model in fp16 (0.5% in fp32), images within 0.25/255 on average. The
-default sphere, which has nothing to do with the reference image, is a
-less stable trajectory: 5% in fp16 (2% in fp32), images within 1.3/255.
-The difference starts at 0.03% after the first step and grows from there;
-it is the fp16 rounding of the latents, which the MLX loop keeps in fp16
-whatever the model dtype.
+steps. With ``--mlx-dtype fp32`` the two pipelines agree to float32
+precision: latents within 0.002% of the reference at the last step, images
+within 0.001/255 on average. In fp16, which is what runs, the latents are
+within 1.2% and the images within 0.25/255. The default sphere, which has
+nothing to do with the reference image, is a less stable trajectory: 5% in
+fp16 (0.006% in fp32), images within 1.2/255. The fp16 difference is
+rounding, amplified step after step: it is 0.03% after the first step.
 """
 
 import argparse
@@ -135,49 +135,54 @@ def run_reference(pt_root, ref, normals, positions, dino, noise, steps):
 
 
 def run_mlx(ref, normals, positions, dino, noise, steps, dtype):
-    """generate_multiview_pbr with the noise of the reference run."""
+    """The MLX pipeline, with the noise of the reference run."""
     import mlx.core as mx
 
-    from hunyuanpaintpbr_mlx.inference import generate_multiview_pbr
-    from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
+    from hunyuanpaintpbr_mlx import vae_mlx
+    from hunyuanpaintpbr_mlx.pipeline_mlx import HunyuanPaintPipelineMLX
+    from hunyuanpaintpbr_mlx.scheduler_mlx import UniPCMultistepSchedulerMLX
 
-    queue = [np.moveaxis(n, 1, -1) for n in noise]  # NCHW -> NHWC
-    real_normal = mx.random.normal
+    dtype = mx.float16 if dtype == "fp16" else mx.float32
+    to_mlx = lambda n: mx.array(np.moveaxis(n, 1, -1)).astype(dtype)  # NCHW -> NHWC  # noqa: E731
+    posterior_noise = [to_mlx(n) for n in noise[:3]]
+    posterior_sample = vae_mlx.DiagonalGaussianDistribution.sample
 
-    def normal(shape=(), dtype=mx.float32, **kwargs):
-        return mx.array(queue.pop(0)).astype(dtype)
+    def sample(self, generator=None):
+        return self.mean + self.std * posterior_noise.pop(0)
 
-    mx.random.normal = normal
+    vae_mlx.DiagonalGaussianDistribution.sample = sample
     try:
-        model = HunyuanPaintModelMLX.from_pretrained()
-        if dtype == "fp32":
-            for module in (model.unet, model.unet_dual, model.image_proj, model.vae):
-                module.set_dtype(mx.float32)
-            model.learned_text_clip = {k: v.astype(mx.float32) for k, v in model.learned_text_clip.items()}
+        pipeline = HunyuanPaintPipelineMLX.from_pretrained("dgrauet/hunyuan3d-2.1-mlx", dtype=dtype)
+        pipeline.scheduler = UniPCMultistepSchedulerMLX.from_config(
+            pipeline.scheduler.config, timestep_spacing="trailing"
+        )
+        pipeline.set_progress_bar_config(disable=True)
+        pipeline.eval()
 
         latents = []
-        scheduler_step = model.scheduler.step
 
-        def step(*args, **kwargs):
-            out = scheduler_step(*args, **kwargs)
-            latents.append(np.moveaxis(np.array(out.astype(mx.float32)), -1, 1))
-            return out
+        def on_step_end(pipe, i, t, callback_kwargs):
+            latents.append(np.moveaxis(np.array(callback_kwargs["latents"].astype(mx.float32)), -1, 1))
+            return {}
 
-        model.scheduler.step = step
-        out = generate_multiview_pbr(
-            model,
-            normal_maps=[np.asarray(image, dtype=np.float32) / 255.0 for image in normals],
-            position_maps=[np.asarray(image, dtype=np.float32) / 255.0 for image in positions],
-            reference_image=np.asarray(ref),
-            dino_hidden_states=mx.array(dino).astype(mx.float16 if dtype == "fp16" else mx.float32),
+        images = pipeline(
+            [ref],
             num_inference_steps=steps,
+            prompt=None,
+            sync_condition=None,
             guidance_scale=3.0,
-            view_size=ref.width,
-            seed=0,
-        )
+            width=ref.width,
+            height=ref.height,
+            num_in_batch=len(normals),
+            images_normal=[normals],
+            images_position=[positions],
+            dino_hidden_states=mx.array(dino).astype(dtype),
+            latents=to_mlx(noise[3]),
+            callback_on_step_end=on_step_end,
+        ).images
     finally:
-        mx.random.normal = real_normal
-    return np.stack(latents), np.stack(out["albedo"] + out["mr"])
+        vae_mlx.DiagonalGaussianDistribution.sample = posterior_sample
+    return np.stack(latents), np.stack([np.array(image) for image in images])
 
 
 def main():
@@ -223,7 +228,7 @@ def main():
 
     import mlx.core as mx
 
-    from hunyuanpaintpbr_mlx.dino_mlx import Dino_v2MLX
+    from hunyuanpaintpbr_mlx.unet.modules_mlx import Dino_v2MLX
     from utils.image_super_utils_mlx import resolve_ckpt_path
 
     weights = types.SimpleNamespace(multiview_pretrained_path="dgrauet/hunyuan3d-2.1-mlx")

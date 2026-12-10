@@ -1,8 +1,8 @@
 """MLX multiview diffusion wrapper for the Hunyuan3D texture pipeline.
 
 Port of ``multiview_utils.py``: the same class, methods and statements, with
-the diffusers pipeline replaced by ``HunyuanPaintModelMLX`` and its call by
-``generate_multiview_pbr``. Differences are marked ``MLX:``.
+the diffusers pipeline replaced by ``HunyuanPaintPipelineMLX``. Differences
+are marked ``MLX:``.
 """
 
 import os
@@ -13,8 +13,8 @@ from PIL import Image
 from typing import List
 from omegaconf import OmegaConf
 
-from hunyuanpaintpbr_mlx.inference import generate_multiview_pbr
-from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
+from hunyuanpaintpbr_mlx.pipeline_mlx import HunyuanPaintPipelineMLX
+from hunyuanpaintpbr_mlx.scheduler_mlx import UniPCMultistepSchedulerMLX
 from utils.image_super_utils_mlx import resolve_ckpt_path
 
 
@@ -27,20 +27,31 @@ class multiviewDiffusionNetMLX:
         self.cfg = cfg
         self.mode = self.cfg.model.params.stable_diffusion_config.custom_pipeline[2:]
 
-        # MLX: one call loads the converted UNet and VAE, in fp16 like the
-        # reference. The model carries the scheduler the reference sets here
-        # (UniPC, trailing timestep spacing).
-        pipeline = HunyuanPaintModelMLX.from_pretrained(config.multiview_pretrained_path)
+        # MLX: the pipeline class is imported, not named by custom_pipeline,
+        # and it downloads the converted weights itself.
+        pipeline = HunyuanPaintPipelineMLX.from_pretrained(config.multiview_pretrained_path, dtype=mx.float16)
+
+        pipeline.scheduler = UniPCMultistepSchedulerMLX.from_config(
+            pipeline.scheduler.config, timestep_spacing="trailing"
+        )
+        pipeline.set_progress_bar_config(disable=True)
+        pipeline.eval()
+        # MLX: the views are decoded one at a time (diffusers'
+        # enable_slicing). Decoding the 12 views of a 512 px run in one
+        # batch, as the reference does, peaks at 24 GB of unified memory,
+        # against 9 GB for the denoising loop; the images are the same.
+        pipeline.vae.enable_slicing()
         setattr(pipeline, "view_size", cfg.model.params.get("view_size", 320))
+        # MLX: no device.
         self.pipeline = pipeline
 
-        # MLX: the converted UNet always has the DINO branch (use_dino), and
-        # config.dino_ckpt_path names the converted weights, which ship with
-        # the paint weights.
-        from hunyuanpaintpbr_mlx.dino_mlx import Dino_v2MLX
+        if hasattr(self.pipeline.unet, "use_dino") and self.pipeline.unet.use_dino:
+            from hunyuanpaintpbr_mlx.unet.modules_mlx import Dino_v2MLX
 
-        self.dino_v2 = Dino_v2MLX(resolve_ckpt_path(config.dino_ckpt_path, config))
-        self.dino_v2.set_dtype(mx.float16)
+            # MLX: config.dino_ckpt_path names the converted weights, which
+            # ship with the paint weights.
+            self.dino_v2 = Dino_v2MLX(resolve_ckpt_path(config.dino_ckpt_path, config))
+            self.dino_v2.set_dtype(mx.float16)
 
     def seed_everything(self, seed):
         random.seed(seed)
@@ -69,27 +80,22 @@ class multiviewDiffusionNetMLX:
             control_images[i] = control_images[i].resize((custom_view_size, custom_view_size))
             if control_images[i].mode == "L":
                 control_images[i] = control_images[i].point(lambda x: 255 if x > 1 else 0, mode="1")
-        # MLX: the generator is a seed, drawn from mx.random.
-        kwargs = dict(seed=0)
+        # MLX: the generator is a PRNG key.
+        kwargs = dict(generator=mx.random.key(0))
 
         num_view = len(control_images) // 2
         normal_image = [[control_images[i] for i in range(num_view)]]
         position_image = [[control_images[i + num_view] for i in range(num_view)]]
 
-        # MLX: generate_multiview_pbr takes one size and float arrays; the
-        # reference pipeline converts the PIL lists itself. The reference
-        # passes no camera_azims, so the view-dependent guidance scale is 1
-        # for every view; none are passed here either.
-        kwargs["view_size"] = custom_view_size
-        kwargs["normal_maps"] = [
-            np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0 for image in normal_image[0]
-        ]
-        kwargs["position_maps"] = [
-            np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0 for image in position_image[0]
-        ]
+        kwargs["width"] = custom_view_size
+        kwargs["height"] = custom_view_size
+        kwargs["num_in_batch"] = num_view
+        kwargs["images_normal"] = normal_image
+        kwargs["images_position"] = position_image
 
-        dino_hidden_states = self.dino_v2(input_images[0])
-        kwargs["dino_hidden_states"] = dino_hidden_states
+        if hasattr(self.pipeline.unet, "use_dino") and self.pipeline.unet.use_dino:
+            dino_hidden_states = self.dino_v2(input_images[0])
+            kwargs["dino_hidden_states"] = dino_hidden_states
 
         sync_condition = None
 
@@ -100,16 +106,14 @@ class multiviewDiffusionNetMLX:
             "ShiftSNRScheduler": 15,
         }
 
-        # MLX: the prompt is not passed; the model uses its learned material
-        # embeddings, as the reference pipeline does with this checkpoint.
-        mvd_image = generate_multiview_pbr(
-            self.pipeline,
-            reference_image=np.array(input_images[0].convert("RGB")),
+        mvd_image = self.pipeline(
+            input_images[0:1],
             num_inference_steps=infer_steps_dict[self.pipeline.scheduler.__class__.__name__.removesuffix("MLX")],
+            prompt=prompt,
+            sync_condition=sync_condition,
             guidance_scale=3.0,
             **kwargs,
-        )
-        mvd_image = [Image.fromarray(image) for image in mvd_image["albedo"] + mvd_image["mr"]]
+        ).images
 
         if "pbr" in self.mode:
             mvd_image = {"albedo": mvd_image[:num_view], "mr": mvd_image[num_view:]}

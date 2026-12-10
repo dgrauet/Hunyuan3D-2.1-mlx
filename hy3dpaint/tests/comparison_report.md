@@ -11,7 +11,7 @@
 ## Setup fixes made to the script
 
 1. **MLX UNet built at `in_channels=12`** with `attention_head_dim=(5, 10, 20, 20)` (matching the
-   PyTorch config), no `_enhance_unet()` — we compare the vanilla UNet topology.
+   PyTorch config), not wrapped in the 2.5D model — we compare the vanilla UNet topology.
 2. **PyTorch UNet rebuilt from `config.json` with `in_channels=12`** (the config says 4 but the
    actual checkpoint has 12-channel `conv_in`). Loading via `from_pretrained` silently drops most
    weights because the checkpoint's keys are nested inside `unet.` / `unet_dual.` with a

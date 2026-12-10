@@ -62,20 +62,26 @@ def main() -> None:
     print(f"      rendered {len(normal_maps)} normal + position maps")
 
     # --- Reference image ---
-    ref = np.array(Image.open(REF_IMAGE_PATH).convert("RGB"))
-    print(f"[2/4] Reference image: {ref.shape}, dtype={ref.dtype}")
+    ref = Image.open(REF_IMAGE_PATH).convert("RGB").resize((VIEW_SIZE, VIEW_SIZE))
+    print(f"[2/4] Reference image: {ref.size}")
 
     # --- Load model ---
     print("[3/4] Loading HunyuanPaintPBR MLX weights...")
     from types import SimpleNamespace
 
     import mlx.core as mx
-    from hunyuanpaintpbr_mlx.dino_mlx import Dino_v2MLX
-    from hunyuanpaintpbr_mlx.load_model import HunyuanPaintModelMLX
+    from hunyuanpaintpbr_mlx.pipeline_mlx import HunyuanPaintPipelineMLX
+    from hunyuanpaintpbr_mlx.scheduler_mlx import UniPCMultistepSchedulerMLX
+    from hunyuanpaintpbr_mlx.unet.modules_mlx import Dino_v2MLX
     from utils.image_super_utils_mlx import resolve_ckpt_path
 
     t0 = time.time()
-    model = HunyuanPaintModelMLX.from_pretrained(WEIGHTS_SOURCE)
+    pipeline = HunyuanPaintPipelineMLX.from_pretrained(WEIGHTS_SOURCE, dtype=mx.float16)
+    pipeline.scheduler = UniPCMultistepSchedulerMLX.from_config(
+        pipeline.scheduler.config, timestep_spacing="trailing"
+    )
+    pipeline.set_progress_bar_config(disable=True)
+    pipeline.eval()
     dino_v2 = Dino_v2MLX(
         resolve_ckpt_path("paint_dino.safetensors", SimpleNamespace(multiview_pretrained_path=WEIGHTS_SOURCE))
     )
@@ -84,34 +90,32 @@ def main() -> None:
 
     # --- Generate ---
     print(f"[4/4] Running denoising ({NUM_STEPS} steps, CFG={CFG})...")
-    from hunyuanpaintpbr_mlx.inference import generate_multiview_pbr
+    to_pil = lambda a: Image.fromarray(np.round(a * 255).astype(np.uint8))  # noqa: E731
 
     t0 = time.time()
-    result = generate_multiview_pbr(
-        model=model,
-        normal_maps=normal_maps,
-        position_maps=position_maps,
-        reference_image=ref,
-        dino_hidden_states=dino_v2(Image.fromarray(ref).resize((VIEW_SIZE, VIEW_SIZE))),
+    images = pipeline(
+        [ref],
         num_inference_steps=NUM_STEPS,
         guidance_scale=CFG,
-        view_size=VIEW_SIZE,
-        seed=42,
-    )
+        generator=mx.random.key(42),
+        width=VIEW_SIZE,
+        height=VIEW_SIZE,
+        num_in_batch=N_VIEWS,
+        images_normal=[[to_pil(n) for n in normal_maps]],
+        images_position=[[to_pil(p) for p in position_maps]],
+        dino_hidden_states=dino_v2(ref),
+    ).images
+    result = {"albedo": images[:N_VIEWS], "mr": images[N_VIEWS:]}
     print(f"      denoise+decode in {time.time() - t0:.1f}s")
 
     # --- Save ---
     for i, (al, mr) in enumerate(zip(result["albedo"], result["mr"])):
-        Image.fromarray(al).save(
-            os.path.join(OUT_DIR, f"albedo_{i}_az{AZIMS[i]}.png")
-        )
-        Image.fromarray(mr).save(
-            os.path.join(OUT_DIR, f"mr_{i}_az{AZIMS[i]}.png")
-        )
+        al.save(os.path.join(OUT_DIR, f"albedo_{i}_az{AZIMS[i]}.png"))
+        mr.save(os.path.join(OUT_DIR, f"mr_{i}_az{AZIMS[i]}.png"))
     print(f"\nOutputs written to {OUT_DIR}")
 
     # Report rough stats on the first albedo view to catch cyan-blob regressions
-    a0 = result["albedo"][0].astype(np.float32) / 255.0
+    a0 = np.asarray(result["albedo"][0], dtype=np.float32) / 255.0
     mean_rgb = a0.reshape(-1, 3).mean(axis=0)
     std_rgb = a0.reshape(-1, 3).std(axis=0)
     print(f"      albedo[0] mean RGB: {mean_rgb.round(3).tolist()}  "

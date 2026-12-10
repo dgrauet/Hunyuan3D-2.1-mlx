@@ -137,27 +137,222 @@ class TestPipeline:
 
 
 class TestMultiviewWrapper:
-    def test_forward_one_keeps_the_reference_preprocessing_and_settings(self):
+    def test_forward_one_differs_from_the_reference_only_where_marked(self):
         ref = _source(_functions(_class(_tree("utils/multiview_utils.py"), "multiviewDiffusionNet").body)["forward_one"])
         new = _source(
             _functions(_class(_tree("utils/multiview_utils_mlx.py"), "multiviewDiffusionNetMLX").body)["forward_one"]
         )
-        # Everything up to the generator, then the view split, are the reference statements.
-        head = ref[: ref.index("kwargs = dict(")]
-        assert new.startswith(head)
-        for statement in (
-            "num_view = len(control_images) // 2",
-            "normal_image = [[control_images[i] for i in range(num_view)]]",
-            "position_image = [[control_images[i + num_view] for i in range(num_view)]]",
-            "guidance_scale=3.0",
-            "'UniPCMultistepScheduler': 15",
-            "dino_hidden_states = self.dino_v2(input_images[0])",
-            "kwargs['dino_hidden_states'] = dino_hidden_states",
-        ):
-            assert statement in ref and statement in new, statement
-        assert ref[ref.index("if 'pbr' in self.mode"):] == new[new.index("if 'pbr' in self.mode"):]
+        # MLX: the generator is a PRNG key, and the scheduler class has the MLX suffix.
+        ref = ref.replace(
+            "torch.Generator(device=self.pipeline.device).manual_seed(0)", "mx.random.key(0)"
+        ).replace("self.pipeline.scheduler.__class__.__name__", "self.pipeline.scheduler.__class__.__name__.removesuffix('MLX')")
+        assert new == ref
         # The reference never passes camera_azims: the view-dependent guidance scale stays 1.
-        assert "camera_azims" not in ref and "camera_azims" not in new
+        assert "camera_azims" not in ref
+
+    def test_init_sets_the_pipeline_up_like_the_reference(self):
+        ref = _source(_functions(_class(_tree("utils/multiview_utils.py"), "multiviewDiffusionNet").body)["__init__"])
+        new = _source(
+            _functions(_class(_tree("utils/multiview_utils_mlx.py"), "multiviewDiffusionNetMLX").body)["__init__"]
+        )
+        for statement in (
+            "pipeline.scheduler = UniPCMultistepScheduler.from_config(pipeline.scheduler.config, timestep_spacing='trailing')",
+            "pipeline.set_progress_bar_config(disable=True)",
+            "pipeline.eval()",
+            "setattr(pipeline, 'view_size', cfg.model.params.get('view_size', 320))",
+            "if hasattr(self.pipeline.unet, 'use_dino') and self.pipeline.unet.use_dino:",
+        ):
+            assert statement in ref, statement
+            assert statement.replace("UniPCMultistepScheduler.", "UniPCMultistepSchedulerMLX.") in new, statement
+        assert "torch_dtype=torch.float16" in ref and "dtype=mx.float16" in new
+
+
+def _full_signature(function):
+    """Positional, variadic and keyword-only arguments with their defaults; annotations are left out."""
+    args = function.args
+    kw_defaults = [None if d is None else ast.unparse(d) for d in args.kw_defaults]
+    return (
+        _signature(function),
+        args.vararg.arg if args.vararg else None,
+        list(zip([a.arg for a in args.kwonlyargs], kw_defaults)),
+        args.kwarg.arg if args.kwarg else None,
+    )
+
+
+def _nested(function, name):
+    return next(n for n in ast.walk(function) if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+# (reference file, class, MLX file, class, reference methods that are not ported, methods only the MLX class has)
+DIFFUSION_CLASSES = [
+    (
+        "hunyuanpaintpbr/pipeline.py",
+        "HunyuanPaintPipeline",
+        "hunyuanpaintpbr_mlx/pipeline_mlx.py",
+        "HunyuanPaintPipelineMLX",
+        {"set_learned_parameters"},  # training
+        {"from_pretrained"},  # DiffusionPipeline.from_pretrained
+    ),
+    ("hunyuanpaintpbr/unet/modules.py", "Dino_v2", "hunyuanpaintpbr_mlx/unet/modules_mlx.py", "Dino_v2MLX", set(), set()),
+    (
+        "hunyuanpaintpbr/unet/modules.py",
+        "Basic2p5DTransformerBlock",
+        "hunyuanpaintpbr_mlx/unet/modules_mlx.py",
+        "Basic2p5DTransformerBlock",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/modules.py",
+        "ImageProjModel",
+        "hunyuanpaintpbr_mlx/unet/modules_mlx.py",
+        "ImageProjModel",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/modules.py",
+        "UNet2p5DConditionModel",
+        "hunyuanpaintpbr_mlx/unet/modules_mlx.py",
+        "UNet2p5DConditionModelMLX",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "AttnUtils",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "AttnUtils",
+        {"check_pytorch_compatibility", "handle_deprecation_warning"},  # guards against old torch and diffusers
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "BaseAttnProcessor",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "BaseAttnProcessor",
+        set(),
+        {"register_module"},  # torch.nn.Module.register_module
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "RotaryEmbedding",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "RotaryEmbedding",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "AttnCore",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "AttnCore",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "PoseRoPEAttnProcessor2_0",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "PoseRoPEAttnProcessor2_0",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "SelfAttnProcessor2_0",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "SelfAttnProcessor2_0",
+        set(),
+        set(),
+    ),
+    (
+        "hunyuanpaintpbr/unet/attn_processor.py",
+        "RefAttnProcessor2_0",
+        "hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py",
+        "RefAttnProcessor2_0",
+        set(),
+        set(),
+    ),
+]
+
+
+class TestDiffusionPipeline:
+    """``pipeline.py``, ``unet/modules.py`` and ``unet/attn_processor.py`` against their MLX ports."""
+
+    @pytest.mark.parametrize("ref_file,ref_class,new_file,new_class,not_ported,mlx_only", DIFFUSION_CLASSES)
+    def test_same_methods_in_the_same_order_with_the_same_signatures(
+        self, ref_file, ref_class, new_file, new_class, not_ported, mlx_only
+    ):
+        """``forward`` is ``__call__`` in MLX; everything else keeps its name."""
+        ref = _functions(_class(_tree(ref_file), ref_class).body)
+        new = _functions(_class(_tree(new_file), new_class).body)
+        assert not_ported <= set(ref) and mlx_only <= set(new)
+        ref = {("__call__" if name == "forward" else name): f for name, f in ref.items() if name not in not_ported}
+        assert [name for name in new if name not in mlx_only] == list(ref)
+        for name in ref:
+            assert _full_signature(new[name]) == _full_signature(ref[name]), name
+
+    def test_module_level_definitions_are_in_the_reference_order(self):
+        def names(path):
+            return [n.name for n in _tree(path).body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+
+        renames = {"Dino_v2": "Dino_v2MLX", "UNet2p5DConditionModel": "UNet2p5DConditionModelMLX"}
+        not_ported = {"compute_voxel_grid_mask", "compute_multi_resolution_mask"}  # attention masks, unused
+        ref = [renames.get(n, n) for n in names("hunyuanpaintpbr/unet/modules.py") if n not in not_ported]
+        new = [n for n in names("hunyuanpaintpbr_mlx/unet/modules_mlx.py") if not n.startswith("_") or n in ref]
+        assert new == ref
+
+        assert names("hunyuanpaintpbr_mlx/unet/attn_processor_mlx.py") == names("hunyuanpaintpbr/unet/attn_processor.py")
+        assert names("hunyuanpaintpbr_mlx/pipeline_mlx.py") == ["to_rgb_image", "HunyuanPaintPipelineMLX"]
+        assert names("hunyuanpaintpbr/pipeline.py") == ["to_rgb_image", "HunyuanPaintPipeline"]
+
+    def test_module_level_functions_keep_their_signatures(self):
+        for ref_file, new_file in (
+            ("hunyuanpaintpbr/pipeline.py", "hunyuanpaintpbr_mlx/pipeline_mlx.py"),
+            ("hunyuanpaintpbr/unet/modules.py", "hunyuanpaintpbr_mlx/unet/modules_mlx.py"),
+        ):
+            ref, new = _functions(_tree(ref_file).body), _functions(_tree(new_file).body)
+            for name in set(ref) & set(new):
+                assert _full_signature(new[name]) == _full_signature(ref[name]), name
+
+    def test_statements_without_tensors_are_the_reference_ones(self):
+        ref_tree, new_tree = _tree("hunyuanpaintpbr/pipeline.py"), _tree("hunyuanpaintpbr_mlx/pipeline_mlx.py")
+        assert _source(_functions(new_tree.body)["to_rgb_image"]) == _source(_functions(ref_tree.body)["to_rgb_image"])
+        ref = _functions(_class(ref_tree, "HunyuanPaintPipeline").body)
+        new = _functions(_class(new_tree, "HunyuanPaintPipelineMLX").body)
+        for name in ("eval", "set_pbr_settings"):
+            assert _source(new[name]) == _source(ref[name]), name
+        # The view-dependent guidance scale.
+        assert _source(_nested(new["denoise"], "cam_mapping")) == _source(_nested(ref["denoise"], "cam_mapping"))
+
+        ref = _functions(_class(_tree("hunyuanpaintpbr/unet/modules.py"), "UNet2p5DConditionModel").body)
+        new = _functions(_class(_tree("hunyuanpaintpbr_mlx/unet/modules_mlx.py"), "UNet2p5DConditionModelMLX").body)
+        assert _source(new["init_attention"]) == _source(ref["init_attention"])
+
+    def test_the_2p5d_unet_settings_are_the_reference_ones(self):
+        """The flags and constants ``UNet2p5DConditionModel.__init__`` sets."""
+
+        def settings(path, name):
+            init = _functions(_class(_tree(path), name).body)["__init__"]
+            values = {}
+            for node in ast.walk(init):
+                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Attribute):
+                    if isinstance(node.value, ast.Constant):
+                        values[node.targets[0].attr] = node.value.value
+            return values
+
+        ref = settings("hunyuanpaintpbr/unet/modules.py", "UNet2p5DConditionModel")
+        new = settings("hunyuanpaintpbr_mlx/unet/modules_mlx.py", "UNet2p5DConditionModelMLX")
+        assert new == ref
+        assert ref["use_dual_stream"] is True and ref["pbr_token_channels"] == 77
+
+    def test_call_defaults_are_the_reference_ones(self):
+        """Guidance scale, size and step count of ``HunyuanPaintPipeline.__call__``."""
+        new = _functions(_class(_tree("hunyuanpaintpbr_mlx/pipeline_mlx.py"), "HunyuanPaintPipelineMLX").body)
+        defaults = dict(_full_signature(new["__call__"])[2])
+        assert defaults["guidance_scale"] == "3.0" and defaults["num_inference_steps"] == "15"
+        assert defaults["width"] == defaults["height"] == "512"
 
 
 class TestMeshUtils:

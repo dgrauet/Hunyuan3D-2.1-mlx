@@ -499,10 +499,12 @@ reference images (0 to 255):
 
 Before, the albedo was washed out (the blue of the hair and of the tail
 mostly gone) and the metallic-roughness views had a green cast on their
-background and stray yellow and red areas. 6 views at 512 px do not fit on
-the CPU with torch (the multiview attention has 24,576 tokens), hence the
-two smaller configurations, which cover the 6-view batch and the 512 px
-resolutions separately.
+background and stray yellow and red areas. 6 views at 512 px did not fit on
+the CPU with torch at the time (the multiview attention has 24,576 tokens),
+hence the two smaller configurations, which cover the 6-view batch and the
+512 px resolutions separately. The script has since learned to run the full
+size; its numbers are in
+[the last section](#structure-the-mlx-files-mirror-pipelinepy-and-modulespy).
 
 The remaining difference is rounding, amplified step after step: it is
 0.03% after the first step. In the float32 rows the MLX latents are still
@@ -584,12 +586,29 @@ same noise), latents at the last step and images (0 to 255):
 |---|---|---|
 | `case_2` maps, 256 px, 6 views | 1.2%, 0.24 | 0.002%, 0.001 |
 | `case_2` maps, 512 px, 2 views | 1.7%, 0.26 | 0.002%, 0.003 |
+| `case_2` maps, 512 px, 6 views (full size) | 0.76%, 0.12 | not run |
 | sphere (script default), 256 px, 6 views | 5.1%, 1.2 | 0.006%, 0.002 |
 
 In float32 the port is the reference to float precision, over the whole
 trajectory. The fp16 rows are rounding: 0.03% after the first step,
 amplified from there, and of the same size as before the change (1.1% and
 0.23 on the first row).
+
+The full-size row came later. In one call, the multiview attention of a
+512 px, 6-view run holds 72 GB of scores on the CPU. The script now
+computes the reference attention by blocks of query rows
+(`attention_by_blocks`, 1.5 GB of scores at a time), which leaves its output
+as it was (`test_compare_paint_pipeline_pytorch.py`), and decodes one view
+at a time on both sides. The reference then takes 30 minutes and the run
+fits on a 32 GB machine (20 GB resident at most). No pixel of the 12 views
+is off by more than 20/255. Run again with the blocks, the first row is at
+1.0% and 0.22: the same rounding, amplified along a slightly different
+path.
+
+A second full-size input, `assets/example_images/1037.png` (a revolver) on
+its Stage 1 mesh, is at 0.42% and 0.05/255. Its cylinder and trigger, black
+in the input image, come out as blue as the frame in the albedo. That is
+the model: the reference pipeline paints them the same.
 
 **Against the previous code** (512 px, 6 views, `case_2`, same mesh, same
 noise): the generated views differ by 0.10/255 (albedo) and 0.03/255

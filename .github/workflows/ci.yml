@@ -7,8 +7,12 @@ on:
 
 jobs:
   unit-tests:
-    # arm64 runner — MLX requires Apple Silicon
-    runs-on: macos-15
+    # Experiment, not to be merged: which runners pick the job up, and how fast.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, ubuntu-24.04-arm, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
@@ -21,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install mlx mlx-arsenal numpy Pillow pytest opencv-python-headless omegaconf
+          pip install "mlx[cpu]" mlx-arsenal numpy Pillow pytest opencv-python-headless omegaconf
 
       - name: Run MLX unit tests
         # e2e tests need converted weights + a real GPU budget — unit suite only

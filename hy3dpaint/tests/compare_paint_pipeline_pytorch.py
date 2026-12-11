@@ -15,23 +15,27 @@ Usage:
     python tests/compare_paint_pipeline_pytorch.py                # 256 px, 6 views
     python tests/compare_paint_pipeline_pytorch.py --view-size 512 --views 2
     python tests/compare_paint_pipeline_pytorch.py --inputs maps.npz
+    python tests/compare_paint_pipeline_pytorch.py --inputs maps.npz --view-size 512   # full size
 
 ``--inputs`` is an ``.npz`` with ``normal_maps`` and ``position_maps``,
 (N, H, W, 3) in [0, 1] with a background of ones, as the renderer makes
 them. Without it, the maps of a sphere are used.
 
-The reference attention runs on the CPU without a memory-efficient kernel:
-6 views at 512 px need about 70 GB. 256 px with 6 views, or 512 px with 2,
-fit in 16 GB and take about 5 minutes.
+The reference attention runs on the CPU, by blocks of query rows
+(``attention_by_blocks``): in one call, the multiview attention of 6 views
+at 512 px would hold 72 GB of scores. 256 px with 6 views, or 512 px with 2,
+take about 6 minutes. The full size, 512 px with 6 views, takes 35 and fits
+on a 32 GB machine.
 
 Measured with the rendered maps of case_2 passed through ``--inputs``, 15
 steps. With ``--mlx-dtype fp32`` the two pipelines agree to float32
 precision: latents within 0.002% of the reference at the last step, images
 within 0.001/255 on average. In fp16, which is what runs, the latents are
-within 1.2% and the images within 0.25/255. The default sphere, which has
-nothing to do with the reference image, is a less stable trajectory: 5% in
-fp16 (0.006% in fp32), images within 1.2/255. The fp16 difference is
-rounding, amplified step after step: it is 0.03% after the first step.
+within 1.2% and the images within 0.25/255 (0.8% and 0.12/255 at full
+size). The default sphere, which has nothing to do with the reference
+image, is a less stable trajectory: 5% in fp16 (0.006% in fp32), images
+within 1.2/255. The fp16 difference is rounding, amplified step after step:
+it is 0.03% after the first step.
 """
 
 import argparse
@@ -45,6 +49,42 @@ from PIL import Image
 
 HY3DPAINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, HY3DPAINT)
+
+# Bytes of attention scores the reference computes at once.
+ATTENTION_BLOCK_BYTES = 3 * 2**29
+
+
+def attention_by_blocks(scaled_dot_product_attention, block_bytes=ATTENTION_BLOCK_BYTES):
+    """``scaled_dot_product_attention`` computed by blocks of query rows.
+
+    The rows of an attention do not depend on each other, so the output is
+    that of the single call. The scores of the multiview attention of a
+    512 px, 6-view run (24,576 tokens, 72 GB for the guidance batch) are
+    never held whole.
+    """
+    import torch
+
+    def attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+        # Scores of one query row of one sample, all heads.
+        row = int(np.prod(query.shape[1:-2])) * key.shape[-2] * query.element_size()
+        if query.shape[0] * query.shape[-2] * row <= block_bytes or attn_mask is not None or is_causal:
+            return scaled_dot_product_attention(
+                query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs
+            )
+        rows = max(1, block_bytes // row)
+        out = torch.empty(*query.shape[:-1], value.shape[-1], dtype=value.dtype)
+        for b in range(query.shape[0]):
+            for start in range(0, query.shape[-2], rows):
+                out[b, ..., start : start + rows, :] = scaled_dot_product_attention(
+                    query[b : b + 1, ..., start : start + rows, :],
+                    key[b : b + 1],
+                    value[b : b + 1],
+                    dropout_p=dropout_p,
+                    **kwargs,
+                )[0]
+        return out
+
+    return attention
 
 
 def sphere_maps(n_views, size):
@@ -85,6 +125,8 @@ def run_reference(pt_root, ref, normals, positions, dino, noise, steps):
         return tensor_to(self, *args, **kwargs) if args or kwargs else self
 
     torch.Tensor.to = to
+    scaled_dot_product_attention = torch.nn.functional.scaled_dot_product_attention
+    torch.nn.functional.scaled_dot_product_attention = attention_by_blocks(scaled_dot_product_attention)
 
     from diffusers import AutoencoderKL, DDIMScheduler, UniPCMultistepScheduler
     from diffusers.models.autoencoders import vae as vae_module
@@ -106,6 +148,8 @@ def run_reference(pt_root, ref, normals, positions, dino, noise, steps):
     pipeline = HunyuanPaintPipeline(vae, None, None, unet, scheduler, None)
     pipeline.set_progress_bar_config(disable=True)
     pipeline.eval()
+    # One view decoded at a time, on both sides: same images, less memory.
+    pipeline.vae.enable_slicing()
 
     latents = []
 
@@ -131,6 +175,7 @@ def run_reference(pt_root, ref, normals, positions, dino, noise, steps):
             callback_on_step_end=on_step_end,
         ).images
     torch.Tensor.to = tensor_to
+    torch.nn.functional.scaled_dot_product_attention = scaled_dot_product_attention
     return np.stack(latents), np.stack([np.array(image) for image in images])
 
 
@@ -158,6 +203,7 @@ def run_mlx(ref, normals, positions, dino, noise, steps, dtype):
         )
         pipeline.set_progress_bar_config(disable=True)
         pipeline.eval()
+        pipeline.vae.enable_slicing()
 
         latents = []
 

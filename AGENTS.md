@@ -10,6 +10,12 @@ This fork must stay trivially mergeable with upstream:
 - Config defaults must match the PyTorch reference exactly. Any deviation hides a port bug — match first, optimize only for a documented framework constraint (e.g. a Metal command-buffer budget), and drop the deviation once the constraint is gone.
 - **Iso-upstream includes the runtime execution config, not just code structure**: dtype policy (upstream runs both stages in fp16 end-to-end), device semantics, scheduler precision islands. MLX type promotion is stricter than PyTorch's (0-d arrays are not weak like torch scalar tensors), so a single fp32 constant silently upcasts everything downstream — verify actual kernel dtypes with `smeltr record` + op summary after any pipeline change, don't trust the code diff.
 - Keep `git fetch upstream` clean: the only tolerated upstream edits are the README MLX section and appended MLX deps in `hy3dshape/requirements.txt`.
+- **Fidelity beats visual preference.** When the port's output differs from upstream, align it with upstream even if the deviation looks as good or better (a darker UniPC back view, a different UV inpainting); show the before/after, but keep a deviation only for a documented framework constraint. Every past "improvement" hid a port bug (`docs/forward_pass.md`).
+
+## MLX pitfalls seen here
+
+- `nn.Upsample(mode="linear")` returns fp32 for fp16 input: it made the DINO context fp32 and one CFG pass in three ran in fp32 (fixed in #16). Cast back after it.
+- A memory peak read from the MLX allocator includes its buffer cache (freed buffers kept up to the limit): the 25 GB once blamed on RealESRGAN was cache, live arrays peak at ~10 GB during paint diffusion. Cap it with `mx.set_cache_limit`, don't tile for it.
 
 ## Workflow
 

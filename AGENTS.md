@@ -31,3 +31,12 @@ This fork must stay trivially mergeable with upstream:
 - e2e scripts (`tests/test_stage1_to_stage2.py`, `hy3dpaint/tests/test_e2e_*.py`) need converted weights (HF `dgrauet/hunyuan3d-2.1-mlx`, override with `HUNYUAN3D_MLX_WEIGHTS_DIR`) and a real GPU — run manually, not in CI.
 - Parity vs PyTorch (torch is a dev-only dep): `hy3dpaint/tests/compare_paint_pipeline_pytorch.py` runs the reference paint pipeline and the MLX one on the same inputs and noise; `hy3dpaint/tests/compare_mlx_pytorch.py` covers the plain UNet layer by layer. Validated status lives in `hy3dpaint/tests/DEBUGGING_STATUS.md`.
 - Root `conftest.py` falls back to the MLX CPU backend when Metal is unavailable (CI runners).
+
+## CI and the macOS runner budget
+
+GitHub's macOS runners are scarce (jobs can queue for hours), so the macOS jobs in
+`.github/workflows/ci.yml` are a final check, not the development loop: run the full
+local gate before pushing and push a pull request once it is ready, not every commit.
+They run on pull requests that change code, and with the full matrix on release PRs,
+weekly and on demand (`gh workflow run CI`); they are skipped on draft PRs, docs-only
+changes and pushes to `main`. Policy: `.github/scripts/ci-plan.sh`.
